@@ -6,3 +6,8 @@ Payload/
 *.xcresult
 .DS_Store
 xcuserdata/
+logs_*.txt
+smoke/
+artifacts/
+joblog*
+
