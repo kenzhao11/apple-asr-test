@@ -11,6 +11,14 @@ struct FireRedDecodeResult {
     let availableMB: Double
 }
 
+struct FireRedC4Result {
+    let text: String
+    let seconds: Double
+    let memMB: Double
+    let availableMB: Double
+    let segments: Int
+}
+
 struct FireRedLoadResult {
     let seconds: Double
     let memMB: Double
@@ -58,8 +66,38 @@ func deviceIdentifier() -> String {
     return String(cString: machine)
 }
 
+private final class C4Collector {
+    private let lock = NSLock()
+    private var texts: [String] = []
+    private var count = 0
+
+    func append(_ text: String) {
+        lock.lock()
+        texts.append(text)
+        lock.unlock()
+    }
+
+    func incrementCount() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    func snapshot() -> (texts: [String], count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (texts, count)
+    }
+}
+
 actor FireRedEngine {
     private var recognizer: SherpaOnnxOfflineRecognizer?
+    private var vad: SherpaOnnxVoiceActivityDetectorWrapper?
+
+    func unloadAll() {
+        recognizer = nil
+        vad = nil
+    }
 
     func modelDirectory() -> URL? {
         guard let root = Bundle.main.resourceURL?.appendingPathComponent("model") else { return nil }
@@ -77,8 +115,7 @@ actor FireRedEngine {
         return true
     }
 
-    /// 加载 FireRedASR2-AED int8 模型（不计入每个文件的识别秒数）。
-    func loadModel() throws -> FireRedLoadResult {
+    private func makeRecognizer(numThreads: Int) throws -> (SherpaOnnxOfflineRecognizer, Double) {
         guard let root = modelDirectory() else {
             throw FireRedError.message("模型文件缺失：App 包内没有 model 目录")
         }
@@ -91,7 +128,6 @@ actor FireRedEngine {
                 throw FireRedError.message("模型文件缺失：\(path)")
             }
         }
-
         let start = Date()
         let fireRed = sherpaOnnxOfflineFireRedAsrModelConfig(
             encoder: encoderPath,
@@ -99,7 +135,7 @@ actor FireRedEngine {
         )
         let modelConfig = sherpaOnnxOfflineModelConfig(
             tokens: tokensPath,
-            numThreads: 4,
+            numThreads: numThreads,
             debug: 0,
             fireRedAsr: fireRed
         )
@@ -111,22 +147,66 @@ actor FireRedEngine {
         )
         let created = SherpaOnnxOfflineRecognizer(config: &config)
         let elapsed = Date().timeIntervalSince(start)
-        recognizer = created
+        return (created, elapsed)
+    }
 
-        let version = getSherpaOnnxVersion()
-        let ortVersion = getSherpaOnnxOnnxruntimeVersion()
+    /// 加载整段识别模型（T2 / T6）。
+    func loadModel(numThreads: Int) throws -> FireRedLoadResult {
+        recognizer = nil
+        vad = nil
+        let (created, elapsed) = try makeRecognizer(numThreads: numThreads)
+        recognizer = created
         return FireRedLoadResult(
             seconds: elapsed,
             memMB: currentPhysFootprintMB(),
             availableMB: currentAvailableMemoryMB(),
-            sherpaVersion: version,
-            onnxruntimeVersion: ortVersion
+            sherpaVersion: getSherpaOnnxVersion(),
+            onnxruntimeVersion: getSherpaOnnxOnnxruntimeVersion()
         )
     }
 
-    /// 识别单个 wav：先转成 16 kHz 单声道 float，再送入 OfflineRecognizer。
-    /// 计时只包含「送入音频到拿到文字」，不含音频读取/转换。
-    func recognize(url: URL) throws -> FireRedDecodeResult {
+    /// 加载 C4 需要的 FireRedASR2-AED（num_threads=4）+ Silero VAD。
+    func loadC4Model(numThreads: Int, vadModelPath: String) throws -> FireRedLoadResult {
+        recognizer = nil
+        vad = nil
+        guard FileManager.default.fileExists(atPath: vadModelPath) else {
+            throw FireRedError.message("VAD 模型缺失：\(vadModelPath)")
+        }
+        let start = Date()
+        let (created, _) = try makeRecognizer(numThreads: numThreads)
+        let silero = sherpaOnnxSileroVadModelConfig(
+            model: vadModelPath,
+            threshold: 0.5,
+            minSilenceDuration: 0.25,
+            minSpeechDuration: 0.25,
+            windowSize: 512,
+            maxSpeechDuration: 3.0
+        )
+        var vadConfig = sherpaOnnxVadModelConfig(
+            sileroVad: silero,
+            sampleRate: 16000,
+            numThreads: 1,
+            provider: "cpu",
+            debug: 0
+        )
+        let createdVad = SherpaOnnxVoiceActivityDetectorWrapper(
+            config: &vadConfig,
+            buffer_size_in_seconds: 30
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        recognizer = created
+        vad = createdVad
+        return FireRedLoadResult(
+            seconds: elapsed,
+            memMB: currentPhysFootprintMB(),
+            availableMB: currentAvailableMemoryMB(),
+            sherpaVersion: getSherpaOnnxVersion(),
+            onnxruntimeVersion: getSherpaOnnxOnnxruntimeVersion()
+        )
+    }
+
+    /// T2 / T6：整段识别，计时为送入整段音频到拿到文字。
+    func recognizeWhole(url: URL) throws -> FireRedDecodeResult {
         guard let recognizer else {
             throw FireRedError.message("模型尚未加载")
         }
@@ -140,6 +220,77 @@ actor FireRedEngine {
             seconds: elapsed,
             memMB: currentPhysFootprintMB(),
             availableMB: currentAvailableMemoryMB()
+        )
+    }
+
+    /// C4：按真实时间每 100 ms 喂 100 ms 音频，Silero VAD 切段后立刻在后台队列识别。
+    /// seconds = 从最后 100 ms 音频喂完到所有段识别完成（整句文字可用）的时间。
+    func recognizeC4(url: URL) async throws -> FireRedC4Result {
+        guard let recognizer, let vad else {
+            throw FireRedError.message("C4 模型/VAD 尚未加载")
+        }
+        let samples = try FireRedEngine.loadSamples16kMonoFloat(url: url)
+        vad.reset()
+
+        let queue = DispatchQueue(label: "com.kenzh.appleasrtest.c4.asr")
+        let group = DispatchGroup()
+        let collector = C4Collector()
+
+        func drainVAD() {
+            while !vad.isEmpty() {
+                var segmentSamples: [Float] = []
+                do {
+                    let segment = vad.front()
+                    segmentSamples = segment.samples
+                }
+                vad.pop()
+                guard !segmentSamples.isEmpty else { continue }
+                collector.incrementCount()
+                group.enter()
+                queue.async {
+                    let result = recognizer.decode(samples: segmentSamples, sampleRate: 16000)
+                    collector.append(result.text)
+                    group.leave()
+                }
+            }
+        }
+
+        let chunkSize = 1600  // 100 ms @ 16 kHz
+        let total = samples.count
+        var offset = 0
+        var chunkIndex = 0
+        let feedStart = Date()
+        while offset < total {
+            let end = min(offset + chunkSize, total)
+            let chunk = Array(samples[offset..<end])
+            vad.acceptWaveform(samples: chunk)
+            drainVAD()
+            offset = end
+            chunkIndex += 1
+            if offset < total {
+                let target = feedStart.addingTimeInterval(Double(chunkIndex) * 0.1)
+                let remaining = target.timeIntervalSince(Date())
+                if remaining > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                }
+            }
+        }
+
+        let lastAudioFed = Date()
+        vad.flush()
+        drainVAD()
+        group.wait()
+        let elapsed = Date().timeIntervalSince(lastAudioFed)
+        vad.reset()
+
+        let snapshot = collector.snapshot()
+        let text = snapshot.texts.filter { !$0.isEmpty }.joined(separator: " ")
+        return FireRedC4Result(
+            text: text,
+            seconds: elapsed,
+            memMB: currentPhysFootprintMB(),
+            availableMB: currentAvailableMemoryMB(),
+            segments: snapshot.count
         )
     }
 

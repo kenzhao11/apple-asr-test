@@ -6,8 +6,14 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Text("FireRedASR2 iPhone 速度/内存测试")
+            Text("FireRedASR2 提速测试（T2 / T6 / C4 / A1rt）")
                 .font(.headline)
+                .multilineTextAlignment(.center)
+
+            Text("全程约 20 分钟，请保持屏幕常亮、App 在前台")
+                .font(.footnote.bold())
+                .foregroundStyle(.orange)
+                .multilineTextAlignment(.center)
 
             Text(runner.summary)
                 .font(.subheadline.bold())
@@ -23,12 +29,20 @@ struct ContentView: View {
                 .foregroundStyle(runner.uploadMessage.contains("失败") ? .red : .primary)
                 .multilineTextAlignment(.center)
 
-            HStack(spacing: 12) {
-                Button("继续跑") {
-                    runner.resume()
+            HStack(spacing: 10) {
+                if runner.hasExisting {
+                    Button("继续跑") {
+                        runner.resume()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(runner.running || !runner.canResume)
+                } else {
+                    Button("开始跑") {
+                        runner.startFresh()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(runner.running)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(runner.running || !runner.canResume)
 
                 Button("重新跑") {
                     runner.startFresh()

@@ -9,24 +9,27 @@ final class TestRunner: ObservableObject {
     @Published var log: String = ""
     @Published var running: Bool = false
     @Published var canResume: Bool = false
+    @Published var hasExisting: Bool = false
     @Published var completedCount: Int = 0
     @Published var totalCount: Int = 0
 
     private let engine = FireRedEngine()
-    private let csvFileName = "apple_asr_result2.csv"
-    private let csvHeader = "file,method,text,seconds,mem_mb,error"
-    private let uploadTag = "apple_asr_result2"
+    private let appleEngine = AppleStreamEngine()
+    private let methods = ["T2", "T6", "C4", "A1rt"]
+    private let csvFileName = "apple_asr_result3.csv"
+    private let csvHeader = "file,method,text,seconds,mem_mb,segments,error"
+    private let uploadTag = "apple_asr_result3"
     private var task: Task<Void, Never>?
 
-    private var hasExistingCSV = false
-    private var existingHasLoadRow = false
-    private var existingFiles: Set<String> = []
+    private var existingKeys: Set<String> = []
+    private var existingLoadRows: Set<String> = []
     private var allFiles: [InputFile] = []
     private var errorCount: Int = 0
 
     private struct InputFile {
         let relativePath: String
         let url: URL
+        let localeID: String
     }
 
     private var csvURL: URL {
@@ -39,24 +42,29 @@ final class TestRunner: ObservableObject {
     func prepareOnLaunch() {
         guard !running else { return }
         allFiles = collectInputFiles()
-        totalCount = allFiles.count
+        totalCount = allFiles.count * methods.count
         guard totalCount > 0 else {
             status = "App 包内没有找到 recordings/1m 或 recordings/2m 下的 wav 文件。"
             summary = "未运行：未找到音频文件"
             return
         }
         refreshExistingState()
-        if hasExistingCSV {
+        if hasExisting {
             if completedCount >= totalCount {
                 summary = "已有完整结果：\(completedCount) / \(totalCount) 条（可点「上传」或「重新跑」）"
-                status = "上次已跑完 \(totalCount) 个文件；CSV 在 Documents/\(csvFileName)"
+                status = "上次已跑完；CSV 在 Documents/\(csvFileName)"
             } else {
-                summary = "上次已跑 \(completedCount) / \(totalCount) 条（点「继续跑」接着跑，或点「上传」上传已有部分）"
+                summary = "上次已跑 \(completedCount) / \(totalCount) 条（点「继续跑」补完剩余，或点「上传」上传已有部分）"
                 status = "已从 Documents/\(csvFileName) 恢复 \(completedCount) 条结果"
             }
-            appendLog("[启动] 检测到已有 CSV：完成 \(completedCount)/\(totalCount) 个文件，hasLoadRow=\(existingHasLoadRow)")
+            appendLog("[启动] 检测到已有 CSV：完成 \(completedCount)/\(totalCount) 条，__load__ 行方法=\(existingLoadRows.sorted())")
         } else {
-            startFresh()
+            summary = "准备就绪：0 / \(totalCount) 条"
+            status = "全程约 20 分钟，请保持屏幕常亮、App 在前台（点「开始跑」）"
+            if ProcessInfo.processInfo.environment["ASR_AUTOSTART"] == "1" {
+                appendLog("[启动] ASR_AUTOSTART=1，自动开始")
+                startFresh()
+            }
         }
     }
 
@@ -64,9 +72,9 @@ final class TestRunner: ObservableObject {
 
     func startFresh() {
         guard !running else { return }
-        if totalCount == 0 {
+        if totalCount == 0 || allFiles.isEmpty {
             allFiles = collectInputFiles()
-            totalCount = allFiles.count
+            totalCount = allFiles.count * methods.count
         }
         guard totalCount > 0 else {
             status = "App 包内没有找到 recordings/1m 或 recordings/2m 下的 wav 文件。"
@@ -76,9 +84,9 @@ final class TestRunner: ObservableObject {
         running = true
         errorCount = 0
         completedCount = 0
-        existingFiles = []
-        existingHasLoadRow = false
-        hasExistingCSV = false
+        existingKeys = []
+        existingLoadRows = []
+        hasExisting = false
         canResume = false
         uploadMessage = ""
         log = ""
@@ -98,12 +106,12 @@ final class TestRunner: ObservableObject {
 
     func resume() {
         guard !running else { return }
-        if totalCount == 0 {
+        if totalCount == 0 || allFiles.isEmpty {
             allFiles = collectInputFiles()
-            totalCount = allFiles.count
+            totalCount = allFiles.count * methods.count
         }
         refreshExistingState()
-        guard hasExistingCSV else {
+        guard hasExisting else {
             startFresh()
             return
         }
@@ -137,7 +145,7 @@ final class TestRunner: ObservableObject {
     private func run(resume: Bool) async {
         if allFiles.isEmpty {
             allFiles = collectInputFiles()
-            totalCount = allFiles.count
+            totalCount = allFiles.count * methods.count
         }
         guard !allFiles.isEmpty else {
             status = "没有音频文件可跑"
@@ -148,76 +156,157 @@ final class TestRunner: ObservableObject {
             refreshExistingState()
         }
 
-        let pending: [InputFile]
-        if resume {
-            pending = allFiles.filter { !existingFiles.contains($0.relativePath) }
-        } else {
-            pending = allFiles
-        }
-
         appendLog("[诊断] device=\(deviceIdentifier()) physicalMemoryGB=\(String(format: "%.1f", Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0))")
-        appendLog("[诊断] model=FireRedASR2-AED int8 (encoder.int8.onnx, decoder.int8.onnx, tokens.txt) num_threads=4 decoding=greedy_search")
+        appendLog("[诊断] model=FireRedASR2-AED int8 + Silero VAD；方法顺序=\(methods.joined(separator: ","))")
         appendLog("[诊断] CSV=\(csvURL.path)")
-        appendLog("[计划] 共 \(allFiles.count) 个文件，待跑 \(pending.count) 个（method=F）")
 
-        var doneFiles = resume ? completedCount : 0
+        var doneCount = resume ? existingKeys.count : 0
         var localErrors = resume ? errorCount : 0
-        var hasLoadRow = resume && existingHasLoadRow
+        var loadRows = resume ? existingLoadRows : []
 
-        if !pending.isEmpty {
-            status = "正在加载 FireRedASR2-AED 模型（约 1.2 GB，可能需要几十秒）…"
-            do {
-                let load = try await engine.loadModel()
-                appendLog(String(
-                    format: "[模型加载] %.3f s, phys_footprint=%.1f MB, available=%.1f MB, sherpa-onnx=%@, onnxruntime=%@",
-                    load.seconds, load.memMB, load.availableMB, load.sherpaVersion, load.onnxruntimeVersion
-                ))
-                if !hasLoadRow {
-                    appendCSVRow(["__load__", "F", "", String(format: "%.3f", load.seconds), String(format: "%.1f", load.memMB), ""])
-                    hasLoadRow = true
-                } else {
-                    appendLog("[模型加载] CSV 已有 __load__ 行，本次加载时间不重复写入")
-                }
-            } catch {
-                status = "模型加载失败：\(error.localizedDescription)"
-                appendLog("[模型加载失败] \(error.localizedDescription)")
-                summary = "已完成 \(doneFiles) / \(totalCount) 条，出错 \(localErrors) 条"
-                canResume = doneFiles < totalCount || hasLoadRow
-                running = false
-                return
-            }
+        for method in methods {
+            let pending = allFiles.filter { !existingKeys.contains("\(method)|\($0.relativePath)") }
+            guard !pending.isEmpty else { continue }
 
-            for (index, file) in pending.enumerated() {
-                status = "正在识别 \(doneFiles + 1)/\(totalCount)：\(file.relativePath)（本轮 \(index + 1)/\(pending.count)）"
-                var text = ""
-                var seconds = ""
-                var memMB = ""
-                var errorText = ""
+            status = "\(method)：加载模型…"
+            if method == "T2" || method == "T6" || method == "C4" {
                 do {
-                    let result = try await engine.recognize(url: file.url)
-                    text = result.text
-                    seconds = String(format: "%.3f", result.seconds)
-                    memMB = String(format: "%.1f", result.memMB)
+                    let load: FireRedLoadResult
+                    if method == "T2" {
+                        load = try await engine.loadModel(numThreads: 2)
+                    } else if method == "T6" {
+                        load = try await engine.loadModel(numThreads: 6)
+                    } else {
+                        guard let root = Bundle.main.resourceURL?.appendingPathComponent("model") else {
+                            throw FireRedError.message("模型目录缺失")
+                        }
+                        let vadPath = root.appendingPathComponent("silero_vad.onnx").path
+                        load = try await engine.loadC4Model(numThreads: 4, vadModelPath: vadPath)
+                    }
                     appendLog(String(
-                        format: "%@ F %.3fs mem=%.1fMB avail=%.1fMB text=%@",
-                        file.relativePath, result.seconds, result.memMB, result.availableMB, text
+                        format: "[%@ 模型加载] %.3f s, phys_footprint=%.1f MB, available=%.1f MB, sherpa-onnx=%@, onnxruntime=%@",
+                        method, load.seconds, load.memMB, load.availableMB, load.sherpaVersion, load.onnxruntimeVersion
                     ))
+                    if !loadRows.contains(method) {
+                        appendCSVRow(["__load__", method, "", String(format: "%.3f", load.seconds), String(format: "%.1f", load.memMB), "", ""])
+                        loadRows.insert(method)
+                    } else {
+                        appendLog("[\(method) 模型加载] CSV 已有 __load__ 行，本次加载时间不重复写入")
+                    }
                 } catch {
-                    errorText = error.localizedDescription
-                    memMB = String(format: "%.1f", currentPhysFootprintMB())
-                    appendLog("\(file.relativePath) F error=\(errorText)")
+                    let message = error.localizedDescription
+                    appendLog("[\(method) 模型加载失败] \(message)")
+                    for file in pending {
+                        appendCSVRow([file.relativePath, method, "", "", String(format: "%.1f", currentPhysFootprintMB()), "", message])
+                        doneCount += 1
+                        localErrors += 1
+                        completedCount = doneCount
+                        errorCount = localErrors
+                        summary = "已完成 \(doneCount) / \(totalCount) 条，出错 \(localErrors) 条"
+                    }
+                    await engine.unloadAll()
+                    continue
                 }
-                if !errorText.isEmpty {
-                    localErrors += 1
+
+                for (index, file) in pending.enumerated() {
+                    status = "\(method)：识别 \(doneCount + 1)/\(totalCount)：\(file.relativePath)（本轮 \(index + 1)/\(pending.count)）"
+                    var text = ""
+                    var seconds = ""
+                    var memMB = ""
+                    var segments = ""
+                    var errorText = ""
+                    do {
+                        if method == "C4" {
+                            let result = try await engine.recognizeC4(url: file.url)
+                            text = result.text
+                            seconds = String(format: "%.3f", result.seconds)
+                            memMB = String(format: "%.1f", result.memMB)
+                            segments = String(result.segments)
+                            appendLog(String(
+                                format: "%@ %@ %.3fs mem=%.1fMB avail=%.1fMB seg=%d text=%@",
+                                file.relativePath, method, result.seconds, result.memMB, result.availableMB, result.segments, text
+                            ))
+                        } else {
+                            let result = try await engine.recognizeWhole(url: file.url)
+                            text = result.text
+                            seconds = String(format: "%.3f", result.seconds)
+                            memMB = String(format: "%.1f", result.memMB)
+                            appendLog(String(
+                                format: "%@ %@ %.3fs mem=%.1fMB avail=%.1fMB text=%@",
+                                file.relativePath, method, result.seconds, result.memMB, result.availableMB, text
+                            ))
+                        }
+                    } catch {
+                        errorText = error.localizedDescription
+                        memMB = String(format: "%.1f", currentPhysFootprintMB())
+                        appendLog("\(file.relativePath) \(method) error=\(errorText)")
+                    }
+                    if !errorText.isEmpty {
+                        localErrors += 1
+                    }
+                    appendCSVRow([file.relativePath, method, text, seconds, memMB, segments, errorText])
+                    doneCount += 1
+                    completedCount = doneCount
+                    errorCount = localErrors
+                    summary = "已完成 \(doneCount) / \(totalCount) 条，出错 \(localErrors) 条"
                 }
-                appendCSVRow([file.relativePath, "F", text, seconds, memMB, errorText])
-                doneFiles += 1
-                completedCount = doneFiles
-                errorCount = localErrors
-                summary = "已完成 \(doneFiles) / \(totalCount) 条，出错 \(localErrors) 条"
+                await engine.unloadAll()
+                appendLog("[\(method)] 本轮完成，已释放模型")
+            } else {
+                // A1rt：苹果 SpeechAnalyzer + SpeechTranscriber
+                status = "A1rt：准备苹果本机语音模型…"
+                let prepErrors = await appleEngine.prepare(localeIDs: ["zh-CN", "en-US"])
+                if prepErrors.isEmpty {
+                    appendLog("[A1rt 模型] zh-CN/en-US 可用（加载时间按 0 记）")
+                } else {
+                    for (locale, message) in prepErrors.sorted(by: { $0.key < $1.key }) {
+                        appendLog("[A1rt 模型不可用] \(locale): \(message)")
+                    }
+                }
+                if !loadRows.contains("A1rt") {
+                    appendCSVRow(["__load__", "A1rt", "", "0.000", String(format: "%.1f", currentPhysFootprintMB()), "", ""])
+                    loadRows.insert("A1rt")
+                } else {
+                    appendLog("[A1rt 模型加载] CSV 已有 __load__ 行，本次不重复写入")
+                }
+
+                for (index, file) in pending.enumerated() {
+                    status = "A1rt：识别 \(doneCount + 1)/\(totalCount)：\(file.relativePath)（本轮 \(index + 1)/\(pending.count)）"
+                    var text = ""
+                    var seconds = ""
+                    var memMB = ""
+                    var errorText = ""
+                    if let prepError = prepErrors[file.localeID] {
+                        errorText = prepError
+                        memMB = String(format: "%.1f", currentPhysFootprintMB())
+                        appendLog("\(file.relativePath) A1rt error=\(errorText)")
+                    } else {
+                        do {
+                            let result = try await appleEngine.recognize(url: file.url, localeID: file.localeID)
+                            text = result.text
+                            seconds = String(format: "%.3f", result.seconds)
+                            memMB = String(format: "%.1f", result.memMB)
+                            appendLog(String(
+                                format: "%@ A1rt %.3fs mem=%.1fMB avail=%.1fMB text=%@",
+                                file.relativePath, result.seconds, result.memMB, result.availableMB, text
+                            ))
+                        } catch {
+                            errorText = error.localizedDescription
+                            memMB = String(format: "%.1f", currentPhysFootprintMB())
+                            appendLog("\(file.relativePath) A1rt error=\(errorText)")
+                        }
+                    }
+                    if !errorText.isEmpty {
+                        localErrors += 1
+                    }
+                    appendCSVRow([file.relativePath, "A1rt", text, seconds, memMB, "", errorText])
+                    doneCount += 1
+                    completedCount = doneCount
+                    errorCount = localErrors
+                    summary = "已完成 \(doneCount) / \(totalCount) 条，出错 \(localErrors) 条"
+                }
+                appendLog("[A1rt] 本轮完成")
             }
-        } else {
-            appendLog("[计划] 没有剩余文件需要跑")
         }
 
         status = "全部跑完，正在自动上传…"
@@ -234,8 +323,9 @@ final class TestRunner: ObservableObject {
             uploadMessage = "没有可上传的 CSV"
             status = "已完成"
         }
-        summary = "已完成 \(doneFiles) / \(totalCount) 条，出错 \(localErrors) 条"
-        canResume = doneFiles < totalCount
+        summary = "已完成 \(doneCount) / \(totalCount) 条，出错 \(localErrors) 条"
+        canResume = doneCount < totalCount
+        hasExisting = doneCount > 0 || !loadRows.isEmpty
         running = false
     }
 
@@ -324,21 +414,36 @@ final class TestRunner: ObservableObject {
 
     private func refreshExistingState() {
         let rows = readExistingCSV()
-        let fileRows = rows.filter { ($0.first ?? "") != "__load__" }
-        existingFiles = Set(fileRows.compactMap { $0.first }.filter { !$0.isEmpty })
-        existingHasLoadRow = rows.contains { ($0.first ?? "") == "__load__" }
-        errorCount = fileRows.filter { $0.count > 5 && !$0[5].isEmpty }.count
-        completedCount = existingFiles.count
-        hasExistingCSV = completedCount > 0 || existingHasLoadRow
-        canResume = hasExistingCSV && completedCount < totalCount
+        var keys: Set<String> = []
+        var loads: Set<String> = []
+        var errors = 0
+        for row in rows {
+            let file = row.count > 0 ? row[0] : ""
+            let method = row.count > 1 ? row[1] : ""
+            if file == "__load__" {
+                if !method.isEmpty { loads.insert(method) }
+                continue
+            }
+            if file.isEmpty || method.isEmpty { continue }
+            keys.insert("\(method)|\(file)")
+            if row.count > 6 && !row[6].isEmpty {
+                errors += 1
+            }
+        }
+        existingKeys = keys
+        existingLoadRows = loads
+        errorCount = errors
+        completedCount = keys.count
+        hasExisting = !keys.isEmpty || !loads.isEmpty
+        canResume = hasExisting && completedCount < totalCount
     }
 
     // MARK: - Helpers
 
     private func appendLog(_ line: String) {
         log += line + "\n"
-        if log.count > 30000 {
-            log = String(log.suffix(20000))
+        if log.count > 40000 {
+            log = String(log.suffix(28000))
         }
         NSLog("[AppleASRTest] %@", line)
     }
@@ -374,7 +479,12 @@ final class TestRunner: ObservableObject {
             let dir = root.appendingPathComponent(dist)
             guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
             for name in names.filter({ $0.hasSuffix(".wav") }).sorted() {
-                result.append(InputFile(relativePath: "\(dist)/\(name)", url: dir.appendingPathComponent(name)))
+                let localeID = name.hasPrefix("zh_") ? "zh-CN" : "en-US"
+                result.append(InputFile(
+                    relativePath: "\(dist)/\(name)",
+                    url: dir.appendingPathComponent(name),
+                    localeID: localeID
+                ))
             }
         }
         if let spec = ProcessInfo.processInfo.environment["ASR_FILES"], !spec.isEmpty {
