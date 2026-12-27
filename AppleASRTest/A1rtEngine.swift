@@ -108,7 +108,7 @@ actor AppleStreamEngine {
             } catch {
                 let message: String
                 if let a1Error = error as? A1rtError {
-                    message = a1Error.message
+                    message = a1Error.errorDescription ?? "不支持：未知错误"
                 } else {
                     message = "不支持：\(error.localizedDescription)"
                 }
