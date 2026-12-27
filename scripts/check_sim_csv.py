@@ -45,12 +45,15 @@ for r in rows:
     elif method == "C4":
         if r["error"].strip():
             raise SystemExit(f"C4 unexpected error: {r['error']}")
-        if not r["text"].strip():
-            raise SystemExit("C4 empty text")
         if not r["seconds"].strip():
             raise SystemExit("C4 missing seconds")
         if not r["segments"].strip().isdigit():
             raise SystemExit("C4 segments should be integer: " + r["segments"])
+        segs = int(r["segments"])
+        if segs > 0 and not r["text"].strip():
+            raise SystemExit("C4 has segments but empty text")
+        if segs == 0:
+            print("  note: C4 VAD produced 0 segments for", r["file"], "(empty text allowed)")
     else:
         # A1rt：模拟器上 SpeechTranscriber 可能不可用（error 非空），允许；有文字时必须带 seconds
         if r["error"].strip():
