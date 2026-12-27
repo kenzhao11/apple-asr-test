@@ -1,0 +1,8 @@
+docs_ref/
+build/
+build-sim/
+Payload/
+*.ipa
+*.xcresult
+.DS_Store
+xcuserdata/
