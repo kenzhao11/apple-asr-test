@@ -13,3 +13,5 @@ artifacts/
 joblog*
 Resources/model/*.onnx
 Resources/model/tokens.txt
+artifacts*/
+
