@@ -343,7 +343,6 @@ final class ASREngine {
         activeRecognizer = recognizer
         defer { activeRecognizer = nil }
 
-        recognizer.requiresOnDeviceRecognition = onDevice
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = onDevice
         request.shouldReportPartialResults = false
