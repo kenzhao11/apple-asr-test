@@ -5,6 +5,10 @@ options:
     iOS: "26.0"
   createIntermediateGroups: true
   defaultSourceDirectoryType: group
+packages:
+  sherpa-onnx:
+    url: https://github.com/k2-fsa/sherpa-onnx
+    exactVersion: 2.0.4
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -19,17 +23,22 @@ targets:
       - path: AppleASRTest
       - path: Resources/recordings
         type: folder
+      - path: Resources/model
+        type: folder
+    dependencies:
+      - package: sherpa-onnx
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kenzhao.appleasrtest
         PRODUCT_NAME: AppleASRTest
-        MARKETING_VERSION: "0.1"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2"
+        CURRENT_PROJECT_VERSION: "2"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Config/Info.plist
         TARGETED_DEVICE_FAMILY: "1"
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"
         SWIFT_VERSION: "5.0"
+        OTHER_LDFLAGS: "$(inherited) -lc++"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""

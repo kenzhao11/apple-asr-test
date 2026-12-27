@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,8 +36,32 @@ jobs:
           echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
           "$HOME/.local/xcodegen/bin/xcodegen" --version
 
+      - name: Download FireRedASR2-AED int8 model
+        run: |
+          set -euo pipefail
+          URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26.tar.bz2"
+          echo "Downloading $URL"
+          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/firered2.tar.bz2" "$URL"
+          ls -lh "$RUNNER_TEMP/firered2.tar.bz2"
+          tar -xjf "$RUNNER_TEMP/firered2.tar.bz2" -C "$RUNNER_TEMP"
+          SRC="$RUNNER_TEMP/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"
+          mkdir -p Resources/model
+          cp "$SRC/encoder.int8.onnx" "$SRC/decoder.int8.onnx" "$SRC/tokens.txt" Resources/model/
+          rm -rf "$SRC" "$RUNNER_TEMP/firered2.tar.bz2"
+          ls -lh Resources/model
+          test -f Resources/model/encoder.int8.onnx
+          test -f Resources/model/decoder.int8.onnx
+          test -f Resources/model/tokens.txt
+
       - name: Generate Xcode project
         run: xcodegen generate
+
+      - name: Resolve Swift packages (sherpa-onnx 2.0.4)
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project AppleASRTest.xcodeproj \
+            -scheme AppleASRTest | tee resolve-packages.log
 
       - name: Build Release for device
         run: |
@@ -59,13 +83,16 @@ jobs:
           set -euo pipefail
           APP="build/Build/Products/Release-iphoneos/AppleASRTest.app"
           test -d "$APP"
-          test -f "$APP/recordings/1m/zh_01.wav"
-          test -f "$APP/recordings/1m/en_15.wav"
-          test -f "$APP/recordings/2m/zh_15.wav"
-          test -f "$APP/recordings/2m/en_01.wav"
           echo "wav count: $(find "$APP/recordings" -name '*.wav' | wc -l | tr -d ' ')"
-          find "$APP/recordings" -maxdepth 2 -type d | sort
-          plutil -p "$APP/Info.plist" | grep -E 'CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion|NSSpeechRecognitionUsageDescription|UIFileSharingEnabled|LSSupportsOpeningDocumentsInPlace|NSLocalNetworkUsageDescription'
+          test "$(find "$APP/recordings" -name '*.wav' | wc -l | tr -d ' ')" = "60"
+          test -f "$APP/recordings/1m/zh_01.wav"
+          test -f "$APP/recordings/2m/en_15.wav"
+          ls -lh "$APP/model"
+          test -f "$APP/model/encoder.int8.onnx"
+          test -f "$APP/model/decoder.int8.onnx"
+          test -f "$APP/model/tokens.txt"
+          plutil -p "$APP/Info.plist" | grep -E 'CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion|UIFileSharingEnabled|LSSupportsOpeningDocumentsInPlace|NSLocalNetworkUsageDescription'
+          du -sh "$APP"
 
       - name: Package unsigned IPA
         run: |
@@ -80,7 +107,7 @@ jobs:
           rm -rf Payload
           mkdir Payload
           cp -R "$APP" Payload/AppleASRTest.app
-          /usr/bin/zip -qry "$IPA" Payload
+          /usr/bin/zip -qry -1 "$IPA" Payload
           shasum -a 256 "$IPA" > "$IPA.sha256"
           ls -lh "$IPA"
           cat "$IPA.sha256"
@@ -109,7 +136,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build | tee xcodebuild-sim.log
 
-      - name: Simulator smoke test (2 files x 4 methods)
+      - name: Simulator smoke test (1 en + 1 zh file, method F)
         run: |
           set -euo pipefail
           DEVICE="$(python3 scripts/pick_simulator.py)"
@@ -118,36 +145,40 @@ jobs:
           xcrun simctl boot "$DEVICE" 2>/dev/null || true
           xcrun simctl bootstatus "$DEVICE" -b
           xcrun simctl install "$DEVICE" build-sim/Build/Products/Debug-iphonesimulator/AppleASRTest.app
-          # 模拟器无法用 simctl privacy 授予语音识别权限：先关机，在 TCC.db 预授权后重启
-          xcrun simctl shutdown "$DEVICE" 2>/dev/null || true
-          sleep 3
-          python3 scripts/grant_speech_tcc.py "$DEVICE" com.kenzhao.appleasrtest
-          xcrun simctl boot "$DEVICE"
-          xcrun simctl bootstatus "$DEVICE" -b
-          xcrun simctl spawn "$DEVICE" launchctl setenv ASR_LIMIT 2
+          xcrun simctl spawn "$DEVICE" launchctl setenv ASR_FILES "1m/en_01.wav,2m/zh_01.wav"
           (xcrun simctl launch --console "$DEVICE" com.kenzhao.appleasrtest > app-console.log 2>&1 &)
           DATA=""
-          for i in $(seq 1 240); do
+          FOUND=0
+          for i in $(seq 1 300); do
             DATA=$(xcrun simctl get_app_container "$DEVICE" com.kenzhao.appleasrtest data 2>/dev/null || true)
-            if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result.csv" ]; then
-              echo "CSV found after $((i * 2))s"
-              break
+            if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result2.csv" ]; then
+              LINES=$(wc -l < "$DATA/Documents/apple_asr_result2.csv" | tr -d ' ')
+              if [ "$LINES" -ge 4 ]; then
+                echo "CSV complete after $((i * 2))s (lines=$LINES)"
+                FOUND=1
+                break
+              fi
             fi
             sleep 2
           done
           xcrun simctl io "$DEVICE" screenshot simulator-screen.png || true
-          if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result.csv" ]; then
-            cp "$DATA/Documents/apple_asr_result.csv" simulator-result.csv
+          if [ "$FOUND" = "1" ]; then
+            cp "$DATA/Documents/apple_asr_result2.csv" simulator-result.csv
             echo "=== simulator-result.csv ==="
             cat simulator-result.csv
             python3 scripts/check_sim_csv.py simulator-result.csv
           else
-            echo "CSV not found within timeout"
+            echo "CSV not complete within timeout"
+            if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result2.csv" ]; then
+              cp "$DATA/Documents/apple_asr_result2.csv" simulator-result.csv
+              cat simulator-result.csv || true
+            fi
+            exit 1
           fi
           echo "=== app console (tail) ==="
           tail -n 200 app-console.log || true
           echo "=== simulator log (tail) ==="
-          xcrun simctl spawn "$DEVICE" log show --last 6m --style compact --predicate 'process == "AppleASRTest"' 2>/dev/null | tail -n 120 || true
+          xcrun simctl spawn "$DEVICE" log show --last 12m --style compact --predicate 'process == "AppleASRTest"' 2>/dev/null | tail -n 150 || true
           xcrun simctl terminate "$DEVICE" com.kenzhao.appleasrtest 2>/dev/null || true
 
       - name: Upload simulator smoke artifacts
@@ -170,6 +201,7 @@ jobs:
           path: |
             xcodebuild.log
             xcodebuild-sim.log
+            resolve-packages.log
             app-console.log
           if-no-files-found: ignore
           retention-days: 7

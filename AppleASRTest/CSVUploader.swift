@@ -5,8 +5,8 @@ enum CSVUploader {
 
     /// 以 multipart/form-data 上传 CSV：
     /// - 文件字段名 f，文件名以 .csv 结尾
-    /// - 文本字段 n = apple_asr_result
-    static func upload(csvData: Data, filename: String = "apple_asr_result.csv") async -> String {
+    /// - 文本字段 n = tag（v0.2 为 apple_asr_result2）
+    static func upload(csvData: Data, filename: String, tag: String) async -> String {
         let boundary = "----AppleASRTestBoundary\(UUID().uuidString)"
         var body = Data()
 
@@ -19,7 +19,7 @@ enum CSVUploader {
         // 文本字段 n
         append("--\(boundary)\r\n")
         append("Content-Disposition: form-data; name=\"n\"\r\n\r\n")
-        append("apple_asr_result\r\n")
+        append("\(tag)\r\n")
 
         // 文件字段 f
         append("--\(boundary)\r\n")

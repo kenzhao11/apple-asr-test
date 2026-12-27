@@ -1,4 +1,5 @@
 docs_ref/
+docs_ref2/
 build/
 build-sim/
 Payload/
@@ -7,9 +8,8 @@ Payload/
 .DS_Store
 xcuserdata/
 logs_*.txt
-smoke/
+smoke*/
 artifacts/
 joblog*
-
-smoke*/
-
+Resources/model/*.onnx
+Resources/model/tokens.txt
