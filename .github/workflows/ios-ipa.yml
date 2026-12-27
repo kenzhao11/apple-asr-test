@@ -112,18 +112,7 @@ jobs:
       - name: Simulator smoke test (2 files x 4 methods)
         run: |
           set -euo pipefail
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-cands = []
-for runtime, devs in data["devices"].items():
-    if "iOS-26" in runtime or "iOS-27" in runtime:
-        for d in devs:
-            if d.get("isAvailable") and d["name"].startswith("iPhone"):
-                cands.append((runtime, d["name"], d["udid"]))
-cands.sort()
-print(cands[0][2] if cands else "")
-')
+          DEVICE="$(python3 scripts/pick_simulator.py)"
           echo "DEVICE=$DEVICE"
           test -n "$DEVICE"
           xcrun simctl boot "$DEVICE" 2>/dev/null || true
@@ -147,18 +136,7 @@ print(cands[0][2] if cands else "")
             cp "$DATA/Documents/apple_asr_result.csv" simulator-result.csv
             echo "=== simulator-result.csv ==="
             cat simulator-result.csv
-            python3 - <<'PY'
-import csv
-rows = list(csv.DictReader(open("simulator-result.csv", encoding="utf-8")))
-print("rows:", len(rows))
-print("methods:", sorted({r["method"] for r in rows}))
-print("files:", sorted({r["file"] for r in rows}))
-ok = [r for r in rows if not r["error"].strip()]
-err = [r for r in rows if r["error"].strip()]
-print("ok:", len(ok), "error:", len(err))
-for r in err[:8]:
-    print("  error row:", r["file"], r["method"], r["error"][:160])
-PY
+            python3 scripts/check_sim_csv.py simulator-result.csv
           else
             echo "CSV not found within timeout"
           fi
