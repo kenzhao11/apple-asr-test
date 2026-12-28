@@ -31,17 +31,49 @@ if not any(path.endswith('/libllama.a') for path in paths):
     raise SystemExit('libllama.a missing from build outputs')
 root.joinpath('libraries.txt').write_text('\n'.join(paths)+'\n', encoding='utf-8')
 PY
-  FUNASR_LIBRARY=$(find "$BUILD" -path '*/Release-*/libfunasr-ios.a' -print -quit)
-  test -n "$FUNASR_LIBRARY"
+  LIB_DIR=$(find "$BUILD" -path '*/Release-*' -type d -name Release-\* -print -quit)
+  test -n "$LIB_DIR"
   python3 - "$BUILD" <<'PY'
 import pathlib, subprocess, sys
 root = pathlib.Path(sys.argv[1])
-libraries = root.joinpath('libraries.txt').read_text().splitlines()
-subprocess.run(['xcrun', 'libtool', '-static', '-o', str(root/'libFunASR.a'), *libraries], check=True)
+config = root.joinpath('libraries.txt').read_text().splitlines()
+funasr = sorted(root.rglob('Release-*/libfunasr-ios.a'))
+if len(funasr) != 1:
+    raise SystemExit(f'expected one funasr-ios.a, found {funasr}')
+output = root/'libFunASR.a'
+subprocess.run(['xcrun', 'libtool', '-static', '-o', str(output), *config, str(funasr[0])], check=True)
+if not output.is_file() or output.stat().st_size < 1_000_000:
+    raise SystemExit(f'merged runtime archive missing or too small: {output}')
 PY
 done
-rm -rf Native/FunASR.xcframework
-xcodebuild -create-xcframework \
-  -library "$PWD/native-build-iphoneos/libFunASR.a" -headers Native \
-  -library "$PWD/native-build-iphonesimulator/libFunASR.a" -headers Native \
-  -output Native/FunASR.xcframework
+python3 - <<'PY'
+import pathlib, plistlib, shutil
+root = pathlib.Path('Native/FunASR.xcframework')
+shutil.rmtree(root, ignore_errors=True)
+entries = [
+    ('ios-arm64', 'iphoneos', None, 'ios'),
+    ('ios-arm64-simulator', 'iphonesimulator', 'simulator', 'ios'),
+]
+libraries = []
+for identifier, sdk, variant, platform in entries:
+    directory = root/identifier
+    directory.mkdir(parents=True)
+    shutil.copy2(pathlib.Path(f'native-build-{sdk}/libFunASR.a'), directory/'libFunASR.a')
+    headers = directory/'Headers'
+    headers.mkdir()
+    for name in ('FunASRBridge.h',):
+        shutil.copy2(pathlib.Path('Native')/name, headers/name)
+    item = {
+        'LibraryIdentifier': identifier,
+        'LibraryPath': 'libFunASR.a',
+        'HeadersPath': 'Headers',
+        'SupportedArchitectures': ['arm64'],
+        'SupportedPlatform': platform,
+    }
+    if variant:
+        item['SupportedPlatformVariant'] = variant
+    libraries.append(item)
+root.mkdir(exist_ok=True)
+with (root/'Info.plist').open('wb') as stream:
+    plistlib.dump({'AvailableLibraries': libraries, 'CFBundlePackageType': 'XFWK', 'XCFrameworkFormatVersion': '1.0'}, stream)
+PY
