@@ -33,7 +33,6 @@ root.joinpath('libraries.txt').write_text('\n'.join(paths)+'\n', encoding='utf-8
 PY
   FUNASR_LIBRARY=$(find "$BUILD" -path '*/Release-*/libfunasr-ios.a' -print -quit)
   test -n "$FUNASR_LIBRARY"
-  printf '%s\n' "$FUNASR_LIBRARY" >> "$BUILD/libraries.txt"
   python3 - "$BUILD" <<'PY'
 import pathlib, subprocess, sys
 root = pathlib.Path(sys.argv[1])
@@ -41,7 +40,8 @@ libraries = root.joinpath('libraries.txt').read_text().splitlines()
 subprocess.run(['xcrun', 'libtool', '-static', '-o', str(root/'libFunASR.a'), *libraries], check=True)
 PY
 done
+rm -rf Native/FunASR.xcframework
 xcodebuild -create-xcframework \
-  -library native-build-iphoneos/libFunASR.a -headers Native \
-  -library native-build-iphonesimulator/libFunASR.a -headers Native \
+  -library "$PWD/native-build-iphoneos/Release-iphoneos/libfunasr-ios.a" -headers Native \
+  -library "$PWD/native-build-iphonesimulator/Release-iphonesimulator/libfunasr-ios.a" -headers Native \
   -output Native/FunASR.xcframework
