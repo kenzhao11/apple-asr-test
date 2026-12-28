@@ -143,6 +143,7 @@ final class TestRunner: ObservableObject {
     // MARK: - Main run loop
 
     private func run(resume: Bool) async {
+        UIApplication.shared.isIdleTimerDisabled = true
         defer { UIApplication.shared.isIdleTimerDisabled = false }
         if allFiles.isEmpty {
             allFiles = collectInputFiles()

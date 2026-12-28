@@ -122,8 +122,6 @@ jobs:
           rm -rf Payload
           mkdir Payload
           cp -R "$APP" Payload/AppleASRTest.app
-          mkdir -p "$APP/Frameworks"
-          cp -R Native/FunASR.xcframework/ios-arm64/FunASR.framework "$APP/Frameworks/"
           /usr/bin/zip -qry -1 "$IPA" Payload
           shasum -a 256 "$IPA" > "$IPA.sha256"
           ls -lh "$IPA"
