@@ -42,6 +42,6 @@ PY
 done
 rm -rf Native/FunASR.xcframework
 xcodebuild -create-xcframework \
-  -library "$PWD/native-build-iphoneos/Release-iphoneos/libFunASR.a" -headers Native \
-  -library "$PWD/native-build-iphonesimulator/Release-iphonesimulator/libFunASR.a" -headers Native \
+  -library "$PWD/native-build-iphoneos/libFunASR.a" -headers Native \
+  -library "$PWD/native-build-iphonesimulator/libFunASR.a" -headers Native \
   -output Native/FunASR.xcframework
