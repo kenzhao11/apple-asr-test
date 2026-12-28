@@ -31,7 +31,9 @@ if not any(path.endswith('/libllama.a') for path in paths):
     raise SystemExit('libllama.a missing from build outputs')
 root.joinpath('libraries.txt').write_text('\n'.join(paths)+'\n', encoding='utf-8')
 PY
-  printf '%s\n' "$BUILD/libfunasr-ios.a" >> "$BUILD/libraries.txt"
+  FUNASR_LIBRARY=$(find "$BUILD" -path '*/Release-*/libfunasr-ios.a' -print -quit)
+  test -n "$FUNASR_LIBRARY"
+  printf '%s\n' "$FUNASR_LIBRARY" >> "$BUILD/libraries.txt"
   python3 - "$BUILD" <<'PY'
 import pathlib, subprocess, sys
 root = pathlib.Path(sys.argv[1])
