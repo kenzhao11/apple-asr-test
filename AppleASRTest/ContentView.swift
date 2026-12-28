@@ -6,13 +6,18 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Text("FireRedASR2 提速测试（T2 / T6 / C4 / A1rt）")
+            Text("Fun-ASR-Nano 速度测试（NG / NC）")
                 .font(.headline)
                 .multilineTextAlignment(.center)
 
-            Text("全程约 20 分钟，请保持屏幕常亮、App 在前台")
+            Text("全程约 10～20 分钟，请保持屏幕常亮、App 在前台")
                 .font(.footnote.bold())
                 .foregroundStyle(.orange)
+                .multilineTextAlignment(.center)
+
+            Text("Fun-ASR-Nano：NG 使用 GPU，NC 使用 CPU")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
 
             Text(runner.summary)
@@ -66,10 +71,6 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding()
-        .onAppear {
-            // 跑测试期间保持屏幕常亮，避免被自动锁屏挂起。
-            UIApplication.shared.isIdleTimerDisabled = true
-            runner.prepareOnLaunch()
-        }
+        .onAppear { runner.prepareOnLaunch() }
     }
 }

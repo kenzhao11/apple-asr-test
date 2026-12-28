@@ -14,4 +14,8 @@ joblog*
 Resources/model/*.onnx
 Resources/model/tokens.txt
 artifacts*/
+Resources/nano-model/
+Native/FunASR.xcframework/
+native-build*/
+vendor/
 

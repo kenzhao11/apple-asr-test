@@ -1,4 +1,4 @@
-name: Build unsigned iOS IPA
+﻿name: Build unsigned iOS IPA
 on:
   workflow_dispatch:
 
@@ -26,6 +26,11 @@ jobs:
           xcode-select -p
           sw_vers
 
+      - name: Install native build tools
+        run: |
+          set -euo pipefail
+          brew install cmake ninja
+
       - name: Install XcodeGen
         run: |
           set -euo pipefail
@@ -36,36 +41,27 @@ jobs:
           echo "$HOME/.local/xcodegen/bin" >> "$GITHUB_PATH"
           "$HOME/.local/xcodegen/bin/xcodegen" --version
 
-      - name: Download FireRedASR2-AED int8 model and Silero VAD
+      - name: Download Fun-ASR-Nano models and build pinned iOS runtime
         run: |
           set -euo pipefail
-          URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26.tar.bz2"
-          echo "Downloading $URL"
-          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/firered2.tar.bz2" "$URL"
-          ls -lh "$RUNNER_TEMP/firered2.tar.bz2"
-          tar -xjf "$RUNNER_TEMP/firered2.tar.bz2" -C "$RUNNER_TEMP"
-          SRC="$RUNNER_TEMP/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"
-          mkdir -p Resources/model
-          cp "$SRC/encoder.int8.onnx" "$SRC/decoder.int8.onnx" "$SRC/tokens.txt" Resources/model/
-          rm -rf "$SRC" "$RUNNER_TEMP/firered2.tar.bz2"
-          VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
-          echo "Downloading $VAD_URL"
-          curl -fL --retry 3 --retry-delay 5 -o Resources/model/silero_vad.onnx "$VAD_URL"
-          ls -lh Resources/model
-          test -f Resources/model/encoder.int8.onnx
-          test -f Resources/model/decoder.int8.onnx
-          test -f Resources/model/tokens.txt
-          test -s Resources/model/silero_vad.onnx
+          mkdir -p Resources/nano-model
+          curl -fL --retry 3 --retry-delay 5 -o Resources/nano-model/funasr-encoder-f16.gguf https://modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-GGUF/resolve/51dcf4922439c10e0c2e59bc99be8a343d2fe71f/funasr-encoder-f16.gguf
+          curl -fL --retry 3 --retry-delay 5 -o Resources/nano-model/qwen3-0.6b-q4km.gguf https://modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-GGUF/resolve/51dcf4922439c10e0c2e59bc99be8a343d2fe71f/qwen3-0.6b-q4km.gguf
+          test "$(wc -c < Resources/nano-model/funasr-encoder-f16.gguf | tr -d ' ')" = 469331008
+          test "$(wc -c < Resources/nano-model/qwen3-0.6b-q4km.gguf | tr -d ' ')" = 484219776
+          bash scripts/build_native.sh
+          ls -lh Resources/nano-model Native/FunASR.xcframework
 
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Resolve Swift packages (sherpa-onnx 2.0.4)
+      - name: Verify models and runtime source revisions
         run: |
           set -euo pipefail
-          xcodebuild -resolvePackageDependencies \
-            -project AppleASRTest.xcodeproj \
-            -scheme AppleASRTest | tee resolve-packages.log
+          git -C vendor/funasr rev-parse HEAD
+          git -C vendor/llama rev-parse HEAD
+          test "$(git -C vendor/funasr rev-parse HEAD)" = a57c05bfe2a91b5e0cb0983479634eba3e28ede5
+          test "$(git -C vendor/llama rev-parse HEAD)" = 803b7fcae893e9caaee3921779628fef83ac0965
 
       - name: Build Release for device
         run: |
@@ -91,11 +87,10 @@ jobs:
           test "$(find "$APP/recordings" -name '*.wav' | wc -l | tr -d ' ')" = "60"
           test -f "$APP/recordings/1m/zh_01.wav"
           test -f "$APP/recordings/2m/en_15.wav"
-          ls -lh "$APP/model"
-          test -f "$APP/model/encoder.int8.onnx"
-          test -f "$APP/model/decoder.int8.onnx"
-          test -f "$APP/model/tokens.txt"
-          test -f "$APP/model/silero_vad.onnx"
+          ls -lh "$APP/nano-model"
+          test "$(stat -f%z "$APP/nano-model/funasr-encoder-f16.gguf")" = 469331008
+          test "$(stat -f%z "$APP/nano-model/qwen3-0.6b-q4km.gguf")" = 484219776
+          test ! -d "$APP/model"
           plutil -p "$APP/Info.plist" | grep -E 'CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion|UIFileSharingEnabled|LSSupportsOpeningDocumentsInPlace|NSLocalNetworkUsageDescription'
           du -sh "$APP"
 
@@ -106,12 +101,14 @@ jobs:
           VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")"
           BUILD="$(plutil -extract CFBundleVersion raw "$APP/Info.plist")"
           DATE="$(date +%Y%m%d)"
-          IPA="AppleASRTest-${VERSION}-${DATE}-unsigned.ipa"
+          IPA="AppleASRTest-0.4-${DATE}-unsigned.ipa"
           echo "IPA_FILE=$IPA" >> "$GITHUB_ENV"
           echo "IPA_NAME=${IPA%.ipa}" >> "$GITHUB_ENV"
           rm -rf Payload
           mkdir Payload
           cp -R "$APP" Payload/AppleASRTest.app
+          mkdir -p "$APP/Frameworks"
+          cp -R Native/FunASR.xcframework/ios-arm64/FunASR.framework "$APP/Frameworks/"
           /usr/bin/zip -qry -1 "$IPA" Payload
           shasum -a 256 "$IPA" > "$IPA.sha256"
           ls -lh "$IPA"
@@ -141,7 +138,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build | tee xcodebuild-sim.log
 
-      - name: Simulator smoke test (4 methods x (__load__ + 2 files))
+      - name: Simulator smoke test (NG + NC x (__load__ + 2 files), NC required)
         run: |
           set -euo pipefail
           DEVICE="$(python3 scripts/pick_simulator.py)"
@@ -155,11 +152,11 @@ jobs:
           (xcrun simctl launch --console "$DEVICE" com.kenzhao.appleasrtest > app-console.log 2>&1 &)
           DATA=""
           FOUND=0
-          for i in $(seq 1 360); do
+          for i in $(seq 1 600); do
             DATA=$(xcrun simctl get_app_container "$DEVICE" com.kenzhao.appleasrtest data 2>/dev/null || true)
-            if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result3.csv" ]; then
-              LINES=$(wc -l < "$DATA/Documents/apple_asr_result3.csv" | tr -d ' ')
-              if [ "$LINES" -ge 13 ]; then
+            if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result4.csv" ]; then
+              LINES=$(wc -l < "$DATA/Documents/apple_asr_result4.csv" | tr -d ' ')
+              if [ "$LINES" -ge 7 ]; then
                 echo "CSV complete after $((i * 2))s (lines=$LINES)"
                 FOUND=1
                 break
@@ -169,14 +166,14 @@ jobs:
           done
           xcrun simctl io "$DEVICE" screenshot simulator-screen.png || true
           if [ "$FOUND" = "1" ]; then
-            cp "$DATA/Documents/apple_asr_result3.csv" simulator-result.csv
+            cp "$DATA/Documents/apple_asr_result4.csv" simulator-result.csv
             echo "=== simulator-result.csv ==="
             cat simulator-result.csv
-            python3 scripts/check_sim_csv.py simulator-result.csv
+            python3 scripts/check_nano_csv.py simulator-result.csv
           else
             echo "CSV not complete within timeout"
-            if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result3.csv" ]; then
-              cp "$DATA/Documents/apple_asr_result3.csv" simulator-result.csv
+            if [ -n "$DATA" ] && [ -f "$DATA/Documents/apple_asr_result4.csv" ]; then
+              cp "$DATA/Documents/apple_asr_result4.csv" simulator-result.csv
               cat simulator-result.csv || true
             fi
             exit 1
@@ -207,7 +204,7 @@ jobs:
           path: |
             xcodebuild.log
             xcodebuild-sim.log
-            resolve-packages.log
+            native-build-iphoneos/CMakeCache.txt
             app-console.log
           if-no-files-found: ignore
           retention-days: 7
