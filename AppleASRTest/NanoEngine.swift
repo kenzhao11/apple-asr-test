@@ -23,8 +23,14 @@ actor NanoEngine {
             throw NanoError.message("模型目录缺失")
         }
         let start = ProcessInfo.processInfo.systemUptime
+        let encoder = root.appendingPathComponent("funasr-encoder-f16.gguf")
+        let llm = root.appendingPathComponent("qwen3-0.6b-q4km.gguf")
+        guard FileManager.default.fileExists(atPath: encoder.path),
+              FileManager.default.fileExists(atPath: llm.path) else {
+            throw NanoError.message("Fun-ASR-Nano 模型文件缺失")
+        }
         handle = funasr_create(root.appendingPathComponent("funasr-encoder-f16.gguf").path,
-                               root.appendingPathComponent("qwen3-0.6b-q4km.gguf").path, gpu)
+                               llm.path, gpu)
         guard let handle else { throw NanoError.message(String(cString: funasr_error())) }
         return (ProcessInfo.processInfo.systemUptime - start, currentPhysFootprintMB(),
                 String(cString: funasr_backend_info(handle)))

@@ -351,10 +351,8 @@ final class TestRunner: ObservableObject {
                 continue
             }
             if file.isEmpty || !methods.contains(method) { continue }
+            if row.count > 5 && !row[5].isEmpty { continue }
             keys.insert("\(method)|\(file)")
-            if row.count > 5 && !row[5].isEmpty {
-                errors += 1
-            }
         }
         existingKeys = keys
         existingLoadRows = loads
