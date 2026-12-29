@@ -4,38 +4,295 @@ import UIKit
 import Combine
 
 @MainActor
-final class E2ERunner: NSObject, ObservableObject {
-    @Published var running=false; @Published var status="未开始"; @Published var transcript=""; @Published var translation=""; @Published var log=""
-    @Published var micMode="measurement"; @Published var silenceMs=600; @Published var relayURL="http://192.168.0.4:8766/tr"; @Published var ttsEnabled=true
-    private let engine=NanoEngine(); private let audio=AVAudioEngine(); private let speech=AVSpeechSynthesizer(); private var queue: Task<Void, Never>?; private var samples=[Float](); private var speaking=false; private var startedAt=0.0; private var lastHigh=0.0; private var baseline:[Float]=[]; private var id=0; private var modeAtStart="measurement"; private var converter: AVAudioConverter?; private var processing: Task<Void, Never>?
-    private var csvURL: URL { FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("e2e5_\(sessionName).csv") }
-    private var zipURL: URL { FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("e2e5_\(sessionName).zip") }
-    private var sessionName=""
-    private let header="id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error"
-    private var outDir: URL { FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("e2e5_\(sessionName)") }
-    override init(){ super.init() }
-    func start(){ guard !running else{return}; sessionName=Self.stamp(); modeAtStart=micMode; silenceMs = [400,600,800].contains(silenceMs) ? silenceMs : 600; running=true; transcript=""; translation=""; samples=[]; baseline=[]; converter=nil; processing=nil; startedAt=ProcessInfo.processInfo.systemUptime; lastHigh=0; id=0; try? (header + "\n").data(using:.utf8)?.write(to: csvURL, options:.atomic); try? FileManager.default.createDirectory(at:outDir,withIntermediateDirectories:true); append(header); UIApplication.shared.isIdleTimerDisabled=true
-        let s=AVAudioSession.sharedInstance(); try? s.setCategory(.playAndRecord,mode: micMode == "voiceChat" ? .voiceChat : .measurement,options:.defaultToSpeaker); try? s.setActive(true)
-        let input=audio.inputNode; let fmt=input.outputFormat(forBus:0); input.installTap(onBus:0,bufferSize:AVAudioFrameCount(max(1,Int(fmt.sampleRate*0.02))),format:fmt){ [weak self] b,_ in self?.ingest(b,rate:fmt.sampleRate) }; audio.prepare(); try? audio.start(); status="收音中（\(micMode)，静音\(silenceMs)ms）" }
-    func stop(){ guard running else{return}; audio.inputNode.removeTap(onBus:0); audio.stop(); running=false; UIApplication.shared.isIdleTimerDisabled=false; status="停止收音，处理队列…"; flush() }
-    private func ingest(_ b:AVAudioPCMBuffer,rate:Double){ guard !speaking else{return}; let target=AVAudioFormat(commonFormat:.pcmFormatFloat32,sampleRate:16000,channels:1,interleaved:false)!; if converter == nil || converter?.inputFormat.sampleRate != rate { converter=AVAudioConverter(from:b.format,to:target) }; guard let converter else{return}; let cap=AVAudioFrameCount(Double(b.frameLength)*16000.0/rate+32); guard let out=AVAudioPCMBuffer(pcmFormat:target,frameCapacity:cap) else{return}; var error:NSError?; var used=false; converter.convert(to:out,error:&error){ _, status in if used { status.pointee = .noDataNow; return nil }; used=true; status.pointee = .haveData; return b }; guard error == nil, let d=out.floatChannelData?[0] else{return}; let n=Int(out.frameLength); var x=[Float](repeating:0,count:n); x.withUnsafeMutableBufferPointer { dst in
-            dst.baseAddress!.update(from: d, count: n)
+final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published var running = false
+    @Published var status = "未开始"
+    @Published var transcript = ""
+    @Published var translation = ""
+    @Published var log = ""
+    @Published var micMode = "measurement"
+    @Published var silenceMs = 600
+    @Published var relayURL = "http://192.168.0.4:8766/tr"
+    @Published var ttsEnabled = true
+    @Published var rows: [Row] = []
+    struct Row: Identifiable { let id: Int; let lang: String; let original: String; let translated: String; let voiceTime: String; let error: String }
+
+    private let engine = NanoEngine()
+    private let audio = AVAudioEngine()
+    private let speech = AVSpeechSynthesizer()
+    private let pipeline = E2EAudioPipeline()
+    private let workQueue = DispatchQueue(label: "com.kenzhao.appleasrtest.e2e-work", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var speaking = false
+    private var acceptingAudio = false
+    private var sessionStart = 0.0
+    private var id = 0
+    private var modeAtStart = "measurement"
+    private var silenceAtStart = 600
+    private var sessionName = ""
+    private var converter: AVAudioConverter?
+    private var pending: [Task<Void, Never>] = []
+    private var startContinuation: CheckedContinuation<TimeInterval?, Never>?
+    private var finishContinuation: CheckedContinuation<Void, Never>?
+    private var activeSpeechID: ObjectIdentifier?
+    private var speechCallTime: TimeInterval = 0
+    private var delayedUnpause: DispatchWorkItem?
+    private var noiseReady = false
+    private var didStop = false
+    private var modelReadyWaiters: [CheckedContinuation<Void, Never>] = []
+    private var modelLoadFailed: String?
+    private let header = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error"
+    private var csvURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).csv") }
+    private var zipURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).zip") }
+    private var outDir: URL { docs.appendingPathComponent("e2e5_\(sessionName)") }
+    private var docs: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+
+    override init() { super.init(); speech.delegate = self }
+
+    func start() {
+        guard !running else { return }
+        sessionName = Self.stamp(); modeAtStart = micMode; silenceAtStart = [400, 600, 800].contains(silenceMs) ? silenceMs : 600
+        sessionStart = ProcessInfo.processInfo.systemUptime; id = 0; rows = []; transcript = ""; translation = ""; log = ""; pending = []; didStop = false; noiseReady = false
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        modelReadyWaiters = []; modelLoadFailed = nil
+        try? Data((header + "\n").utf8).write(to: csvURL, options: .atomic)
+        UIApplication.shared.isIdleTimerDisabled = true
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: micMode == "voiceChat" ? .voiceChat : .measurement, options: [.defaultToSpeaker])
+            try session.setActive(true)
+            try session.overrideOutputAudioPort(.speaker)
+        } catch { status = "音频会话失败：\(error.localizedDescription)"; UIApplication.shared.isIdleTimerDisabled = false; return }
+        stateLock.lock(); acceptingAudio = true; speaking = false; stateLock.unlock()
+        Task { await pipeline.reset() }
+        let input = audio.inputNode
+        let format = input.outputFormat(forBus: 0)
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+            guard let self else { return }
+            let copy = Self.convertTo16k(buffer)
+            guard !copy.isEmpty else { return }
+            self.stateLock.lock(); let allowed = self.acceptingAudio && !self.speaking; self.stateLock.unlock()
+            guard allowed else { return }
+            self.workQueue.async { [weak self] in
+                guard let self else { return }
+                Task { await self.consume(copy) }
+            }
         }
-        samples.append(contentsOf:x); let rms=sqrt(x.reduce(0){$0+$1*$1}/Float(max(1,n))); let db=20*log10(max(rms,0.00001)); let now=ProcessInfo.processInfo.systemUptime
-        if baseline.count < 50 { baseline.append(db); return }
-        let sorted=baseline.sorted(); let p20=sorted[sorted.count/5]; if db > p20+10 { if lastHigh==0 { lastHigh=now } } else if lastHigh>0 && db < p20+6 { let quiet=(now-lastHigh); if quiet>=Double(silenceMs)/1000 { cut(at:now); lastHigh=0; } }
-        if samples.count>240000 { cut(at:now); lastHigh=0 }
+        audio.prepare()
+        do { try audio.start(); running = true; status = "收音中（\(modeAtStart)，静音\(silenceAtStart)ms）; 加载 NC 模型…" }
+        catch { input.removeTap(onBus: 0); status = "麦克风启动失败：\(error.localizedDescription)"; UIApplication.shared.isIdleTimerDisabled = false; return }
+        Task { [weak self] in
+            guard let self else { return }
+            do { let loaded = try await self.engine.load(gpu: false); self.noiseReady = true; self.status = "收音中；NC 模型已加载（\(String(format: "%.2f", loaded.seconds))s）" }
+            catch { self.modelLoadFailed = error.localizedDescription; self.noiseReady = true; self.status = "模型加载失败：\(error.localizedDescription)" }
+            let waiters = self.modelReadyWaiters; self.modelReadyWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
     }
-    private func cut(at end:Double){ let a=samples; samples=[]; let trim=max(0,a.count-Int(Double(silenceMs)/1000*16000)); let seg=Array(a.prefix(trim)); guard seg.count>=4800 else { appendRow([UUID().uuidString,"","\(modeAtStart)","\(silenceMs)","","","",fmt(seg),"","","","","","","","","","too_short"]); return }; id += 1; let wav=outDir.appendingPathComponent("\(id).wav"); writeWav(seg,to:wav); let finish=ProcessInfo.processInfo.systemUptime; let previous=processing; processing=Task{ [weak self] in _=await previous?.value; await self?.process(seg,wav:wav,ended:end,queued:finish) } }
-    private func flush(){ if samples.count>=4800 { cut(at:ProcessInfo.processInfo.systemUptime) }; Task { [weak self] in _=await self?.processing?.value; await MainActor.run { self?.status="已停止" } } }
-    private func process(_ seg:[Float],wav:URL,ended:Double,queued:Double) async { let q=queued-ended; do { let r=try await engine.load(gpu:false); _=r; let a=ProcessInfo.processInfo.systemUptime; let asr=try await engine.recognize(url:wav); let asrEnd=ProcessInfo.processInfo.systemUptime; await engine.unload(); let lang=asr.text.filter{$0.isChinese}.count >= max(1,asr.text.filter{!$0.isWhitespace}.count)*3/10 ? "zh":"en"; await MainActor.run{self.transcript=asr.text}; let textStart=ProcessInfo.processInfo.systemUptime; let (tr,first,full)=try await translate(asr.text,target:lang=="zh" ? "英文":"中文"); await MainActor.run{self.translation=tr}; let voiceStart=ProcessInfo.processInfo.systemUptime; if ttsEnabled { await speak(tr,lang:lang=="zh" ? "en-US":"zh-CN") }; let voice=ProcessInfo.processInfo.systemUptime-voiceStart; appendRow(["\(id)",wav.lastPathComponent,modeAtStart,"\(silenceMs)",lang,asr.text,tr,fmt(seg),fmt(q),fmt(asrEnd-a),fmt(first),fmt(full),fmt(voice),fmt(textStart-ended),fmt(textStart+first-ended),fmt(voiceStart-ended),fmt(asr.memory),""])} catch { appendRow(["\(id)",wav.lastPathComponent,modeAtStart,"\(silenceMs)","","","",fmt(seg),fmt(q),"","","","","","","","",error.localizedDescription]) } }
-    private func translate(_ text:String,target:String) async throws -> (String,Double,Double){ var req=URLRequest(url:URL(string:relayURL)!); req.httpMethod="POST"; req.setValue("application/json",forHTTPHeaderField:"Content-Type"); req.httpBody=try JSONSerialization.data(withJSONObject:["text":text,"target":target]); let begin=ProcessInfo.processInfo.systemUptime; let (bytes,response)=try await URLSession.shared.bytes(for:req); guard (response as? HTTPURLResponse)?.statusCode == 200 else{throw NSError(domain:"relay",code:502)}; var out="", first = -1.0; for try await b in bytes { let s=String(decoding:[b],as:UTF8.self); if first<0 {first=ProcessInfo.processInfo.systemUptime-begin}; out += s }; return(out,first,ProcessInfo.processInfo.systemUptime-begin) }
-    private func speak(_ t:String,lang:String) async { await withCheckedContinuation{ c in let u=AVSpeechUtterance(string:t); u.voice=AVSpeechSynthesisVoice(language:lang); speech.speak(u); c.resume() } }
-    private func writeWav(_ x:[Float],to u:URL){ let f=AVAudioFormat(commonFormat:.pcmFormatFloat32,sampleRate:16000,channels:1,interleaved:false)!; let b=AVAudioPCMBuffer(pcmFormat:f,frameCapacity:AVAudioFrameCount(x.count))!; b.frameLength=b.frameCapacity; x.withUnsafeBufferPointer{ b.floatChannelData![0].initialize(from:$0.baseAddress!,count:x.count) }; try? AVAudioFile(forWriting:u,settings:f.settings).write(from:b) }
-    private func append(_ s:String){ guard let d=(s+"\n").data(using:.utf8) else{return}; if !FileManager.default.fileExists(atPath:csvURL.path) { try? (header+"\n").data(using:.utf8)?.write(to:csvURL,options:.atomic) }; try? d.append(to:csvURL) }
-    private func appendRow(_ a:[String]){ append(a.map{ $0.contains(",") ? "\"\($0.replacingOccurrences(of:"\"",with:"\"\""))\"" : $0}.joined(separator:",")) }
-    private func fmt(_ x:Double)->String{String(format:"%.3f",x)}; private func fmt(_ x:[Float])->String{fmt(Double(x.count)/16000)}
-    private static func stamp()->String{let f=DateFormatter();f.dateFormat="yyyyMMdd-HHmmss";return f.string(from:Date())}
+
+    func stop() {
+        guard running else { return }
+        running = false
+        stateLock.lock(); acceptingAudio = false; stateLock.unlock()
+        audio.inputNode.removeTap(onBus: 0); audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
+        status = "停止收音，处理队列…"
+        Task { [weak self] in
+            guard let self else { return }
+            let segments = await self.pipeline.finishPending()
+            for segment in segments { await self.enqueue(segment) }
+            for task in self.pending { await task.value }
+            await self.engine.unload()
+            await MainActor.run { self.makeZip(); self.status = "已停止；可上传 CSV 和 WAV ZIP" }
+        }
+    }
+
+    private func consume(_ samples: [Float]) async {
+        let segments = await pipeline.ingest(samples, silenceMs: silenceAtStart)
+        for segment in segments { await enqueue(segment) }
+    }
+
+    private func enqueue(_ segment: E2ESegment) async {
+        id += 1
+        let number = id
+        guard !segment.tooShort else {
+            appendRow(["\(number)", "", modeAtStart, "\(silenceAtStart)", "", "", "", fmt(segment.samples), "", "", "", "", "", "", "", "", "", "too_short"])
+            return
+        }
+        let wav = outDir.appendingPathComponent("\(number).wav")
+        do { try writeWav(segment.samples, to: wav) }
+        catch { appendRow(["\(number)", wav.lastPathComponent, modeAtStart, "\(silenceAtStart)", "", "", "", fmt(segment.samples), "", "", "", "", "", "", "", "", "", "wav_write: \(error.localizedDescription)"]); return }
+        let queuedAt = ProcessInfo.processInfo.systemUptime
+        let predecessor = pending.last
+        let task = Task { [weak self] in
+            await predecessor?.value
+            await self?.process(number: number, segment: segment, wav: wav, queuedAt: queuedAt)
+        }
+        pending.append(task)
+    }
+
+    private func process(number: Int, segment: E2ESegment, wav: URL, queuedAt: TimeInterval) async {
+        let queueWait = ProcessInfo.processInfo.systemUptime - queuedAt
+        let end = sessionStart + segment.endTime
+        var lang = ""
+        var original = ""
+        var translated = ""
+        var trFirst: TimeInterval?
+        var trFull: TimeInterval?
+        var ttsStart: TimeInterval?
+        var voiceElapsed: TimeInterval?
+        var mem = ""
+        var errorText = ""
+        var asrDuration: TimeInterval?
+        do {
+            if !noiseReady { await withCheckedContinuation { modelReadyWaiters.append($0) } }
+            if let modelLoadFailed { throw NSError(domain: "FunASR", code: 1, userInfo: [NSLocalizedDescriptionKey: modelLoadFailed]) }
+            let result = try await engine.recognize(url: wav)
+            original = result.text; asrDuration = result.seconds; mem = fmt(result.memory)
+            if original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                errorText = "empty_asr"
+            } else {
+                let han = original.filter(\.isChinese).count
+                let nonspace = original.filter { !$0.isWhitespace }.count
+                lang = han * 10 >= nonspace * 3 ? "zh" : "en"
+                await MainActor.run { self.transcript = original }
+                do {
+                    let (value, first, full) = try await translate(original, target: lang == "zh" ? "英文" : "中文", endTime: end)
+                    translated = value; trFirst = first; trFull = full
+                    await MainActor.run { self.translation = translated }
+                    if translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { errorText = "empty_translation" }
+                    else if ttsEnabled {
+                        let voiceName = lang == "zh" ? "en-US" : "zh-CN"
+                        if let voice = AVSpeechSynthesisVoice(language: voiceName) ?? AVSpeechSynthesisVoice(language: "en-US") {
+                            if let didStart = await speak(translated, voice: voice) {
+                                ttsStart = didStart - speechCallTime
+                                voiceElapsed = didStart - end
+                            } else { errorText = "tts_cancelled" }
+                        } else { errorText = "voice_nil" }
+                    }
+                } catch { errorText = "translation_error: \(error.localizedDescription)" }
+            }
+        } catch { errorText = "asr_error: \(error.localizedDescription)" }
+
+        let row = ["\(number)", wav.lastPathComponent, modeAtStart, "\(silenceAtStart)", lang, original, translated, fmt(segment.samples), fmt(queueWait), asrDuration.map(fmt) ?? "", trFirst.map(fmt) ?? "", trFull.map(fmt) ?? "", ttsStart.map(fmt) ?? "", trFull.map { fmt(end + $0) } ?? "", trFirst.map { fmt(end + $0) } ?? "", voiceElapsed.map(fmt) ?? "", mem, errorText]
+        appendRow(row)
+        await MainActor.run {
+            self.rows.insert(Row(id: number, lang: lang, original: original, translated: translated, voiceTime: voiceElapsed.map(self.fmt) ?? "", error: errorText), at: 0)
+            if self.rows.count > 20 { self.rows.removeLast(self.rows.count - 20) }
+        }
+    }
+
+    private func translate(_ text: String, target: String, endTime: TimeInterval) async throws -> (String, TimeInterval, TimeInterval) {
+        guard let url = URL(string: relayURL) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url); request.httpMethod = "POST"; request.timeoutInterval = 90
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text, "target": target])
+        let begin = ProcessInfo.processInfo.systemUptime
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        var data = Data(); var first: TimeInterval?; var decoder = UTF8StreamDecoder(); var visible = ""
+        for try await byte in bytes {
+            if first == nil { first = ProcessInfo.processInfo.systemUptime - begin }
+            data.append(byte)
+            let updated = decoder.append([byte])
+            if updated != visible { visible = updated; await MainActor.run { self.translation = visible } }
+        }
+        guard let value = decoder.finish() else { throw URLError(.cannotDecodeContentData) }
+        return (value, max(0, first ?? 0), ProcessInfo.processInfo.systemUptime - begin)
+    }
+
+    private func speak(_ text: String, voice: AVSpeechSynthesisVoice) async -> TimeInterval? {
+        stateLock.lock(); speaking = true; stateLock.unlock()
+        await pipeline.setPaused(true)
+        let utterance = AVSpeechUtterance(string: text); utterance.voice = voice
+        activeSpeechID = ObjectIdentifier(utterance)
+        let startTime = await withCheckedContinuation { continuation in
+            startContinuation = continuation
+            speechCallTime = ProcessInfo.processInfo.systemUptime
+            finishContinuation = nil
+            speech.speak(utterance)
+        }
+        guard let startTime else { return nil }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in finishContinuation = continuation }
+        return startTime
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        guard activeSpeechID == ObjectIdentifier(utterance) else { return }
+        log += "TTS didStart\n"
+        startContinuation?.resume(returning: ProcessInfo.processInfo.systemUptime)
+        startContinuation = nil
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { guard activeSpeechID == ObjectIdentifier(utterance) else { return }; speechEnded(cancelled: false) }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { guard activeSpeechID == ObjectIdentifier(utterance) else { return }; speechEnded(cancelled: true) }
+    private func speechEnded(cancelled: Bool) {
+        if let continuation = startContinuation { continuation.resume(returning: nil); startContinuation = nil }
+        finishContinuation?.resume(); finishContinuation = nil
+        delayedUnpause?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock(); self.speaking = false; self.stateLock.unlock()
+            Task { await self.pipeline.setPaused(false) }
+        }
+        delayedUnpause = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: work)
+        if cancelled { log += "TTS didCancel\n" } else { log += "TTS didFinish\n" }
+    }
+
+    func upload() async {
+        guard !running else { status = "请先停止再上传"; return }
+        guard FileManager.default.fileExists(atPath: zipURL.path), let csv = try? Data(contentsOf: csvURL), let zip = try? Data(contentsOf: zipURL) else { status = "CSV 或 WAV ZIP 不存在"; return }
+        status = "上传 CSV…"
+        let tag = "e2e5_\(sessionName)"
+        let csvResult = await CSVUploader.uploadFile(data: csv, filename: csvURL.lastPathComponent, tag: tag, contentType: "text/csv; charset=utf-8")
+        status = "CSV：\(csvResult)；上传 ZIP…"
+        let zipResult = await CSVUploader.uploadFile(data: zip, filename: zipURL.lastPathComponent, tag: tag, contentType: "application/zip")
+        status = "CSV：\(csvResult)\nZIP：\(zipResult)"
+    }
+
+    private func makeZip() {
+        do {
+            if FileManager.default.fileExists(atPath: zipURL.path) { try FileManager.default.removeItem(at: zipURL) }
+            let files = (try? FileManager.default.contentsOfDirectory(at: outDir, includingPropertiesForKeys: nil)) ?? []
+            let entries = try files.filter { $0.pathExtension.lowercased() == "wav" }.map { (name: $0.lastPathComponent, data: try Data(contentsOf: $0)) }
+            try ZipWriter.write(files: entries, to: zipURL)
+        } catch { status = "ZIP 生成失败：\(error.localizedDescription)" }
+    }
+
+    private static func convertTo16k(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        guard let converter = AVAudioConverter(from: buffer.format, to: target) else { return [] }
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16_000 / buffer.format.sampleRate + 64)
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return [] }
+        var error: NSError?; var provided = false
+        converter.convert(to: output, error: &error) { _, status in
+            if provided { status.pointee = .noDataNow; return nil }
+            provided = true; status.pointee = .haveData; return buffer
+        }
+        guard error == nil, let data = output.floatChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
+    }
+
+    private func writeWav(_ values: [Float], to url: URL) throws {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(values.count)), let channel = buffer.floatChannelData?[0] else { throw CocoaError(.fileWriteUnknown) }
+        buffer.frameLength = AVAudioFrameCount(values.count)
+        values.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: values.count) }
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+    }
+
+    private func appendRow(_ fields: [String]) { append(fields.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: ",")) }
+    private func append(_ line: String) {
+        guard let data = (line + "\n").data(using: .utf8) else { return }
+        if !FileManager.default.fileExists(atPath: csvURL.path) { try? Data((header + "\n").utf8).write(to: csvURL, options: .atomic) }
+        do { let file = try FileHandle(forWritingTo: csvURL); try file.seekToEnd(); try file.write(contentsOf: data); try file.close() }
+        catch { status = "CSV 写入失败：\(error.localizedDescription)" }
+    }
+    private func fmt(_ value: Double) -> String { String(format: "%.3f", value) }
+    private func fmt(_ values: [Float]) -> String { fmt(Double(values.count) / 16_000) }
+    private static func stamp() -> String { let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmmss"; return formatter.string(from: Date()) }
 }
-private extension Character { var isChinese:Bool { unicodeScalars.contains{$0.value>=0x4e00 && $0.value<=0x9fff} } }
-private extension Data { func append(to url:URL)throws{ let h=try FileHandle(forWritingTo:url); try h.seekToEnd(); try h.write(contentsOf:self); try h.close() } }
+
+private extension Character {
+    var isChinese: Bool { unicodeScalars.contains { $0.value >= 0x4e00 && $0.value <= 0x9fff } }
+}

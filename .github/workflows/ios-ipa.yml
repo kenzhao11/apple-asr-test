@@ -85,6 +85,12 @@ jobs:
           git -C vendor/llama rev-parse HEAD
           test "$(git -C vendor/llama rev-parse HEAD)" = 803b7fcae893e9caaee3921779628fef83ac0965
 
+      - name: Pure Swift realtime regression tests
+        run: |
+          set -euo pipefail
+          swiftc AppleASRTest/UTF8StreamDecoder.swift AppleASRTest/SegmenterCore.swift tests/RealtimeCoreTests.swift -o "$RUNNER_TEMP/realtime-core-tests"
+          "$RUNNER_TEMP/realtime-core-tests"
+
       - name: Build Release for device
         run: |
           set -euo pipefail
@@ -123,7 +129,7 @@ jobs:
           VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")"
           BUILD="$(plutil -extract CFBundleVersion raw "$APP/Info.plist")"
           DATE="$(date +%Y%m%d)"
-          IPA="AppleASRTest-0.5-${DATE}-unsigned.ipa"
+          IPA="AppleASRTest-0.5.1-${DATE}-unsigned.ipa"
           echo "IPA_FILE=$IPA" >> "$GITHUB_ENV"
           echo "IPA_NAME=${IPA%.ipa}" >> "$GITHUB_ENV"
           rm -rf Payload
@@ -204,6 +210,7 @@ jobs:
           echo "=== simulator log (tail) ==="
           xcrun simctl spawn "$DEVICE" log show --last 20m --style compact --predicate 'process == "AppleASRTest"' 2>/dev/null | tail -n 200 || true
           xcrun simctl terminate "$DEVICE" com.kenzhao.appleasrtest 2>/dev/null || true
+          xcrun simctl shutdown "$DEVICE" 2>/dev/null || true
 
       - name: Upload simulator smoke artifacts
         if: always()

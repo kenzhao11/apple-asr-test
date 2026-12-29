@@ -11,7 +11,7 @@ struct ContentView: View {
     }
     private var e2eView: some View {
         ScrollView { VStack(spacing: 12) {
-            Text("面对面中英互译 · 0.5 实时样机").font(.headline)
+            Text("面对面中英互译 · 0.5.1 实时样机").font(.headline)
             Text("实时麦克风 → 断句 → Fun-ASR-Nano → 翻译 → 朗读").font(.footnote).foregroundStyle(.secondary)
             HStack { Picker("麦克风模式", selection: $e2e.micMode) { Text("measurement").tag("measurement"); Text("voiceChat").tag("voiceChat") }; Picker("静音", selection: $e2e.silenceMs) { Text("400ms").tag(400); Text("600ms").tag(600); Text("800ms").tag(800) } }
             TextField("中转地址", text: $e2e.relayURL).textFieldStyle(.roundedBorder).keyboardType(.URL)
@@ -20,6 +20,18 @@ struct ContentView: View {
             Text(e2e.status).font(.footnote).foregroundStyle(.secondary)
             GroupBox("原文") { Text(e2e.transcript).frame(maxWidth: .infinity, alignment: .leading) }
             GroupBox("译文") { Text(e2e.translation).font(.title3).frame(maxWidth: .infinity, alignment: .leading) }
+            Button("上传 CSV + WAV ZIP") { Task { await e2e.upload() } }.disabled(e2e.running).buttonStyle(.bordered)
+            GroupBox("最近分段（最多 20）") {
+                if e2e.rows.isEmpty { Text("暂无分段").foregroundStyle(.secondary) }
+                ForEach(e2e.rows) { row in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("#\(row.id) · \(row.lang) · e2e_voice_s \(row.voiceTime)").font(.caption.monospaced())
+                        Text("原文：\(row.original)").font(.caption)
+                        Text("译文：\(row.translated)").font(.caption)
+                        if !row.error.isEmpty { Text("错误：\(row.error)").font(.caption).foregroundStyle(.red) }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
+                }
+            }
             Text(e2e.log).font(.caption2.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
         }.padding() }.onAppear { UIApplication.shared.isIdleTimerDisabled = false }
     }
