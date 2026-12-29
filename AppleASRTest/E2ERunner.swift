@@ -4,21 +4,23 @@ import UIKit
 import Combine
 
 @MainActor
-final class E2ERunner: NSObject, ObservableObject, AVAudioRecorderDelegate, AVSpeechSynthesizerDelegate {
+final class E2ERunner: NSObject, ObservableObject {
     @Published var running=false; @Published var status="未开始"; @Published var transcript=""; @Published var translation=""; @Published var log=""
     @Published var micMode="measurement"; @Published var silenceMs=600; @Published var relayURL="http://192.168.0.4:8766/tr"; @Published var ttsEnabled=true
-    private let engine=NanoEngine(); private let audio=AVAudioEngine(); private let speech=AVSpeechSynthesizer(); private var queue=Task<Void,Never>?; private var samples=[Float](); private var speaking=false; private var startedAt=0.0; private var lastHigh=0.0; private var baseline:[Float]=[]; private var id=0; private var modeAtStart="measurement"; private var converter: AVAudioConverter?; private var processing: Task<Void,Never>?
+    private let engine=NanoEngine(); private let audio=AVAudioEngine(); private let speech=AVSpeechSynthesizer(); private var queue: Task<Void, Never>?; private var samples=[Float](); private var speaking=false; private var startedAt=0.0; private var lastHigh=0.0; private var baseline:[Float]=[]; private var id=0; private var modeAtStart="measurement"; private var converter: AVAudioConverter?; private var processing: Task<Void, Never>?
     private var csvURL: URL { FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("e2e5_\(sessionName).csv") }
     private var zipURL: URL { FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("e2e5_\(sessionName).zip") }
     private var sessionName=""
     private let header="id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error"
     private var outDir: URL { FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("e2e5_\(sessionName)") }
-    override init(){ super.init(); speech.delegate=self }
+    override init(){ super.init() }
     func start(){ guard !running else{return}; sessionName=Self.stamp(); modeAtStart=micMode; silenceMs = [400,600,800].contains(silenceMs) ? silenceMs : 600; running=true; transcript=""; translation=""; samples=[]; baseline=[]; converter=nil; processing=nil; startedAt=ProcessInfo.processInfo.systemUptime; lastHigh=0; id=0; try? (header + "\n").data(using:.utf8)?.write(to: csvURL, options:.atomic); try? FileManager.default.createDirectory(at:outDir,withIntermediateDirectories:true); append(header); UIApplication.shared.isIdleTimerDisabled=true
         let s=AVAudioSession.sharedInstance(); try? s.setCategory(.playAndRecord,mode: micMode == "voiceChat" ? .voiceChat : .measurement,options:.defaultToSpeaker); try? s.setActive(true)
         let input=audio.inputNode; let fmt=input.outputFormat(forBus:0); input.installTap(onBus:0,bufferSize:AVAudioFrameCount(max(1,Int(fmt.sampleRate*0.02))),format:fmt){ [weak self] b,_ in self?.ingest(b,rate:fmt.sampleRate) }; audio.prepare(); try? audio.start(); status="收音中（\(micMode)，静音\(silenceMs)ms）" }
     func stop(){ guard running else{return}; audio.inputNode.removeTap(onBus:0); audio.stop(); running=false; UIApplication.shared.isIdleTimerDisabled=false; status="停止收音，处理队列…"; flush() }
-    private func ingest(_ b:AVAudioPCMBuffer,rate:Double){ guard !speaking else{return}; let target=AVAudioFormat(commonFormat:.pcmFormatFloat32,sampleRate:16000,channels:1,interleaved:false)!; if converter == nil || converter?.inputFormat.sampleRate != rate { converter=AVAudioConverter(from:b.format,to:target) }; guard let converter else{return}; let cap=AVAudioFrameCount(Double(b.frameLength)*16000.0/rate+32); guard let out=AVAudioPCMBuffer(pcmFormat:target,frameCapacity:cap) else{return}; var error:NSError?; var used=false; converter.convert(to:out,error:&error){ _, status in if used { status.pointee = .noDataNow; return nil }; used=true; status.pointee = .haveData; return b }; guard error == nil, let d=out.floatChannelData?[0] else{return}; let n=Int(out.frameLength); var x=[Float](repeating:0,count:n); x.withUnsafeMutableBufferPointer{ $0.initialize(from:d,count:n) }
+    private func ingest(_ b:AVAudioPCMBuffer,rate:Double){ guard !speaking else{return}; let target=AVAudioFormat(commonFormat:.pcmFormatFloat32,sampleRate:16000,channels:1,interleaved:false)!; if converter == nil || converter?.inputFormat.sampleRate != rate { converter=AVAudioConverter(from:b.format,to:target) }; guard let converter else{return}; let cap=AVAudioFrameCount(Double(b.frameLength)*16000.0/rate+32); guard let out=AVAudioPCMBuffer(pcmFormat:target,frameCapacity:cap) else{return}; var error:NSError?; var used=false; converter.convert(to:out,error:&error){ _, status in if used { status.pointee = .noDataNow; return nil }; used=true; status.pointee = .haveData; return b }; guard error == nil, let d=out.floatChannelData?[0] else{return}; let n=Int(out.frameLength); var x=[Float](repeating:0,count:n); x.withUnsafeMutableBufferPointer { dst in
+            dst.baseAddress!.update(from: d, count: n)
+        }
         samples.append(contentsOf:x); let rms=sqrt(x.reduce(0){$0+$1*$1}/Float(max(1,n))); let db=20*log10(max(rms,0.00001)); let now=ProcessInfo.processInfo.systemUptime
         if baseline.count < 50 { baseline.append(db); return }
         let sorted=baseline.sorted(); let p20=sorted[sorted.count/5]; if db > p20+10 { if lastHigh==0 { lastHigh=now } } else if lastHigh>0 && db < p20+6 { let quiet=(now-lastHigh); if quiet>=Double(silenceMs)/1000 { cut(at:now); lastHigh=0; } }
@@ -34,7 +36,6 @@ final class E2ERunner: NSObject, ObservableObject, AVAudioRecorderDelegate, AVSp
     private func appendRow(_ a:[String]){ append(a.map{ $0.contains(",") ? "\"\($0.replacingOccurrences(of:"\"",with:"\"\""))\"" : $0}.joined(separator:",")) }
     private func fmt(_ x:Double)->String{String(format:"%.3f",x)}; private func fmt(_ x:[Float])->String{fmt(Double(x.count)/16000)}
     private static func stamp()->String{let f=DateFormatter();f.dateFormat="yyyyMMdd-HHmmss";return f.string(from:Date())}
-    func speechSynthesizer(_ s:AVSpeechSynthesizer,didStart u:AVSpeechUtterance){ }
 }
 private extension Character { var isChinese:Bool { unicodeScalars.contains{$0.value>=0x4e00 && $0.value<=0x9fff} } }
 private extension Data { func append(to url:URL)throws{ let h=try FileHandle(forWritingTo:url); try h.seekToEnd(); try h.write(contentsOf:self); try h.close() } }
