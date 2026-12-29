@@ -24,13 +24,17 @@ jobs:
           set -euo pipefail
           ls -d /Applications/Xcode*.app
           SELECTED=""
+          SELECTED_VERSION=""
           for APP in /Applications/Xcode*.app; do
-            VERSION=$(DEVELOPER_DIR="$APP/Contents/Developer" xcodebuild -version | head -n 1)
+            VERSION_FULL=$(DEVELOPER_DIR="$APP/Contents/Developer" xcodebuild -version 2>&1 || true)
+            VERSION="${VERSION_FULL%%$'\n'*}"
             echo "$APP: $VERSION"
             if [[ "$VERSION" == "Xcode 26."* || "$VERSION" == "Xcode 26" ]]; then
               SELECTED="$APP/Contents/Developer"
+              SELECTED_VERSION="$VERSION"
             fi
           done
+          echo "Selected: $SELECTED ($SELECTED_VERSION)"
           if [ -z "$SELECTED" ]; then
             echo "No installed Xcode 26.x found"
             exit 1
