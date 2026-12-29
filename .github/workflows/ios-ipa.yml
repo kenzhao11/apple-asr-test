@@ -156,6 +156,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             build | tee xcodebuild-sim.log
 
       - name: Simulator smoke test (NG + NC x (__load__ + 2 files), NC required)
