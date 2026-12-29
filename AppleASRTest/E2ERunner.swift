@@ -38,7 +38,6 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var speechCallTime: TimeInterval = 0
     private var delayedUnpause: DispatchWorkItem?
     private var noiseReady = false
-    private var didStop = false
     private var modelReadyWaiters: [CheckedContinuation<Void, Never>] = []
     private var modelLoadFailed: String?
     private let header = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error"
@@ -52,7 +51,7 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func start() {
         guard !running else { return }
         sessionName = Self.stamp(); modeAtStart = micMode; silenceAtStart = [400, 600, 800].contains(silenceMs) ? silenceMs : 600
-        sessionStart = ProcessInfo.processInfo.systemUptime; id = 0; rows = []; transcript = ""; translation = ""; log = ""; pending = []; didStop = false; noiseReady = false
+        sessionStart = ProcessInfo.processInfo.systemUptime; id = 0; rows = []; transcript = ""; translation = ""; log = ""; pending = []; noiseReady = false
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         modelReadyWaiters = []; modelLoadFailed = nil
         try? Data((header + "\n").utf8).write(to: csvURL, options: .atomic)
@@ -138,6 +137,8 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         var translated = ""
         var trFirst: TimeInterval?
         var trFull: TimeInterval?
+        var textElapsed: TimeInterval?
+        var firstCharElapsed: TimeInterval?
         var ttsStart: TimeInterval?
         var voiceElapsed: TimeInterval?
         var mem = ""
@@ -158,6 +159,8 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                 do {
                     let (value, first, full) = try await translate(original, target: lang == "zh" ? "英文" : "中文", endTime: end)
                     translated = value; trFirst = first; trFull = full
+                    textElapsed = max(0, ProcessInfo.processInfo.systemUptime - end)
+                    firstCharElapsed = max(0, (trFirst ?? 0) + (ProcessInfo.processInfo.systemUptime - end - full))
                     await MainActor.run { self.translation = translated }
                     if translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { errorText = "empty_translation" }
                     else if ttsEnabled {
@@ -173,7 +176,7 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             }
         } catch { errorText = "asr_error: \(error.localizedDescription)" }
 
-        let row = ["\(number)", wav.lastPathComponent, modeAtStart, "\(silenceAtStart)", lang, original, translated, fmt(segment.samples), fmt(queueWait), asrDuration.map(fmt) ?? "", trFirst.map(fmt) ?? "", trFull.map(fmt) ?? "", ttsStart.map(fmt) ?? "", trFull.map { fmt(end + $0) } ?? "", trFirst.map { fmt(end + $0) } ?? "", voiceElapsed.map(fmt) ?? "", mem, errorText]
+        let row = ["\(number)", wav.lastPathComponent, modeAtStart, "\(silenceAtStart)", lang, original, translated, fmt(segment.samples), fmt(queueWait), asrDuration.map(fmt) ?? "", trFirst.map(fmt) ?? "", trFull.map(fmt) ?? "", ttsStart.map(fmt) ?? "", textElapsed.map(fmt) ?? "", firstCharElapsed.map(fmt) ?? "", voiceElapsed.map(fmt) ?? "", mem, errorText]
         appendRow(row)
         await MainActor.run {
             self.rows.insert(Row(id: number, lang: lang, original: original, translated: translated, voiceTime: voiceElapsed.map(self.fmt) ?? "", error: errorText), at: 0)
@@ -259,7 +262,9 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         } catch { status = "ZIP 生成失败：\(error.localizedDescription)" }
     }
 
+    private static let conversionQueue = DispatchQueue(label: "com.kenzhao.appleasrtest.e2e-convert", qos: .userInitiated)
     private static func convertTo16k(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        conversionQueue.sync {
         let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
         guard let converter = AVAudioConverter(from: buffer.format, to: target) else { return [] }
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16_000 / buffer.format.sampleRate + 64)
@@ -271,6 +276,7 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         guard error == nil, let data = output.floatChannelData?[0] else { return [] }
         return Array(UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
+        }
     }
 
     private func writeWav(_ values: [Float], to url: URL) throws {

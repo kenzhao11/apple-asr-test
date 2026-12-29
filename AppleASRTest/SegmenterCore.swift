@@ -50,8 +50,11 @@ struct SegmenterCore {
                 if db >= noiseFloor + 10 {
                     highFrames += 1
                     if highFrames >= 8 {
-                        opened = true; active = preRoll
-                        startTime = max(0, frameEnd - Double(preRoll.count) / 16_000)
+                        opened = true
+                        let preSpeechCount = max(0, preRoll.count - highFrames * frameSize)
+                        active = Array(preRoll.prefix(preSpeechCount))
+                        active.append(contentsOf: frame)
+                        startTime = max(0, frameEnd - Double(preSpeechCount + n) / 16_000)
                         preRoll.removeAll(keepingCapacity: true); lastVoicedEnd = frameEnd; silenceStart = nil
                     }
                 } else { highFrames = 0 }
