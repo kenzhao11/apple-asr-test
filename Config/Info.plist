@@ -26,6 +26,8 @@
 	<true/>
 	<key>UIFileSharingEnabled</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于面对面中英互译实时样机录音。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>用于测试苹果自带语音识别：把 App 内的测试音频识别成文字，并生成测试结果文件。</string>
 	<key>NSLocalNetworkUsageDescription</key>
