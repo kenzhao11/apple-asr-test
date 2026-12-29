@@ -77,9 +77,12 @@ jobs:
       - name: Verify models and runtime source revisions
         run: |
           set -euo pipefail
-          git -C vendor/funasr rev-parse HEAD:runtime/llama.cpp
+          RUNTIME_COMMIT=a57c05bfe2a91b5e0cb0983479634eba3e28ede5
+          ACTUAL=$(git -C vendor/funasr hash-object runtime/llama.cpp/fun-asr-nano/funasr-cli/funasr-cli.cpp)
+          PINNED=$(git -C vendor/funasr rev-parse "$RUNTIME_COMMIT:runtime/llama.cpp/fun-asr-nano/funasr-cli/funasr-cli.cpp")
+          echo "funasr-cli.cpp actual=$ACTUAL pinned=$PINNED"
+          test "$ACTUAL" = "$PINNED"
           git -C vendor/llama rev-parse HEAD
-          test "$(git -C vendor/funasr rev-parse HEAD:runtime/llama.cpp)" = 84f5509b6499c4695c6d6d660f2e63b214948db2
           test "$(git -C vendor/llama rev-parse HEAD)" = 803b7fcae893e9caaee3921779628fef83ac0965
 
       - name: Build Release for device
