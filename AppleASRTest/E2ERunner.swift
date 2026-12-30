@@ -61,6 +61,14 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     private var modelLoadFailed: String?
     private var renderHasAudio = false
     private var renderFinished = false
+    private var speechTesting = false
+    private var renderDone = false
+    private var scheduledBuffers = 0
+    private var playedBuffers = 0
+    private var speechTesting = false
+    private var renderDone = false
+    private var scheduledBuffers = 0
+    private var playedBuffers = 0
     private let header = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error,wall_end_s,audio_clock_s"
     private var csvURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).csv") }
     private var zipURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).zip") }
@@ -73,6 +81,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     override init() { super.init(); speech.delegate = self }
 
     func start() {
+        guard !speechTesting else { return }
         guard !running else { return }
         sessionName = Self.stamp(); modeAtStart = micMode; silenceAtStart = [600, 800, 1000].contains(silenceMs) ? silenceMs : 1000
         sessionStart = 0; firstTapWall = nil; firstTapAudioSeen = false; inputFrames = 0; outputSamples = 0; wallClockByAudioSample = []; lastAudioReport = ProcessInfo.processInfo.systemUptime; id = 0; rows = []; transcript = ""; translation = ""; log = ""; pending = []; noiseReady = false
@@ -135,6 +144,8 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     }
 
     func speechTest() {
+        guard !running, !speechTesting else { return }
+        speechTesting = true
         guard !running else { return }
         let session = AVAudioSession.sharedInstance()
         do {
@@ -153,7 +164,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
             if let zh = AVSpeechSynthesisVoice(language: "zh-CN") { _ = await self.speak("你好，这是朗读测试。", voice: zh) }
             if let en = AVSpeechSynthesisVoice(language: "en-US") { _ = await self.speak("Hello, this is a speech test.", voice: en) }
             await MainActor.run {
-                self.audio.inputNode.removeTap(onBus: 0); self.audio.stop(); self.status = "朗读测试完成（\(selectedMode)）"; self.log += "speech_test_complete\n"
+                self.audio.inputNode.removeTap(onBus: 0); self.audio.stop(); self.speechTesting = false; self.status = "朗读测试完成（\(selectedMode)）"; self.log += "speech_test_complete\n"
             }
         }
     }
@@ -300,41 +311,36 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     }
 
     private func speak(_ text: String, voice: AVSpeechSynthesisVoice) async -> TimeInterval? {
-        stateLock.lock(); speaking = true; stateLock.unlock()
-        await pipeline.setPaused(true)
-        let utterance = AVSpeechUtterance(string: text); utterance.voice = voice
-        let callTime = ProcessInfo.processInfo.systemUptime
-        ttsBufferCount = 0; ttsFrameCount = 0; renderHasAudio = false; renderFinished = false
+        stateLock.lock(); speaking = true; stateLock.unlock(); await pipeline.setPaused(true)
+        let utterance = AVSpeechUtterance(string: text); utterance.voice = voice; let callTime = ProcessInfo.processInfo.systemUptime
+        ttsBufferCount = 0; ttsFrameCount = 0; ttsFirstSchedule = nil; renderDone = false; scheduledBuffers = 0; playedBuffers = 0
+        voiceConverter = AVAudioConverter(from: AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!, to: Self.speechTargetFormat)
         let result: (TimeInterval, TimeInterval)? = await withCheckedContinuation { continuation in
             renderContinuation = continuation
-            renderStartTimeout = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, let self, !self.renderHasAudio else { return }
-                self.renderContinuation?.resume(returning: nil); self.renderContinuation = nil; self.releaseSpeakingAfterDelay()
-            }
+            renderStartTimeout = Task { [weak self] in try? await Task.sleep(for: .seconds(3)); guard !Task.isCancelled else { return }; self?.finishRender(nil) }
+            renderFinishTimeout = Task { [weak self] in try? await Task.sleep(for: .seconds(30)); guard !Task.isCancelled else { return }; self?.finishRender(nil) }
             speech.write(utterance) { [weak self] buffer in
-                guard let self, let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else { return }
-                self.ttsBufferCount += 1; self.ttsFrameCount += AVAudioFramePosition(renderBuffer.frameLength); self.renderHasAudio = true
-                self.playerNode.scheduleBuffer(renderBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                    guard let self, !self.renderFinished else { return }
-                    self.renderFinished = true
-                    let started = self.ttsFirstSchedule ?? ProcessInfo.processInfo.systemUptime
-                    self.renderStartTimeout?.cancel(); self.renderFinishTimeout?.cancel()
-                    self.renderContinuation?.resume(returning: (started - callTime, ProcessInfo.processInfo.systemUptime - callTime)); self.renderContinuation = nil
-                    self.releaseSpeakingAfterDelay()
+                guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
+                DispatchQueue.main.async {
+                    guard self.renderContinuation != nil else { return }
+                    if pcm.frameLength == 0 {
+                        if let tail = self.renderBuffer(pcm, endOfStream: true), tail.frameLength > 0 { self.scheduleRenderBuffer(tail, callTime: callTime) }
+                        self.renderDone = true; if self.scheduledBuffers == 0 { self.finishRender(nil) } else { self.finishRenderIfReady(callTime: callTime) }; return
+                    }
+                    if let converted = self.renderBuffer(pcm, endOfStream: false), converted.frameLength > 0 { self.scheduleRenderBuffer(converted, callTime: callTime) }
                 }
-                if self.ttsBufferCount == 1 { self.ttsFirstSchedule = ProcessInfo.processInfo.systemUptime; self.playerNode.play() }
-            }
-            self.renderFinishTimeout = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(30))
-                guard !Task.isCancelled, let self, self.renderContinuation != nil else { return }
-                self.renderContinuation?.resume(returning: nil); self.renderContinuation = nil; self.releaseSpeakingAfterDelay()
             }
         }
-        guard let result else { return nil }
-        log += "TTS write buffers=\(ttsBufferCount) duration=\(String(format: \"%.3f\", Double(ttsFrameCount) / 24_000.0))s\n"
-        return callTime + result.0
+        voiceConverter = nil; guard let result else { return nil }; let duration = String(format: "%.3f", Double(ttsFrameCount) / 24_000.0); log += "TTS write buffers=\(ttsBufferCount) duration=\(duration)s\n"; return callTime + result.0
     }
+
+    private func scheduleRenderBuffer(_ buffer: AVAudioPCMBuffer, callTime: TimeInterval) {
+        scheduledBuffers += 1; ttsBufferCount += 1; ttsFrameCount += AVAudioFramePosition(buffer.frameLength); if ttsFirstSchedule == nil { ttsFirstSchedule = ProcessInfo.processInfo.systemUptime }
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in DispatchQueue.main.async { guard let self else { return }; self.playedBuffers += 1; self.finishRenderIfReady(callTime: callTime) } }
+        if scheduledBuffers == 1 { playerNode.play() }
+    }
+    private func finishRenderIfReady(callTime: TimeInterval) { guard renderDone, scheduledBuffers > 0, playedBuffers == scheduledBuffers else { return }; let started = ttsFirstSchedule ?? ProcessInfo.processInfo.systemUptime; finishRender((started - callTime, ProcessInfo.processInfo.systemUptime - callTime)) }
+    private func finishRender(_ value: (TimeInterval, TimeInterval)?) { guard let continuation = renderContinuation else { return }; renderContinuation = nil; renderStartTimeout?.cancel(); renderFinishTimeout?.cancel(); continuation.resume(returning: value); releaseSpeakingAfterDelay() }
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         guard activeSpeechID == ObjectIdentifier(utterance) else { return }
         speechStartTimeout?.cancel(); speechStartTimeout = nil
@@ -411,19 +417,18 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         return Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
     }
 
-    private func renderBuffer(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        if input.format.sampleRate == Self.speechTargetFormat.sampleRate && input.format.channelCount == 1 { return input }
-        guard let converter = AVAudioConverter(from: input.format, to: Self.speechTargetFormat) else { return nil }
-        let capacity = AVAudioFrameCount(Double(input.frameLength) * Self.speechTargetFormat.sampleRate / input.format.sampleRate + 256)
-        guard let output = AVAudioPCMBuffer(pcmFormat: Self.speechTargetFormat, frameCapacity: max(64, capacity)) else { return nil }
+    private func renderBuffer(_ input: AVAudioPCMBuffer, endOfStream: Bool) -> AVAudioPCMBuffer? {
+        guard let converter = voiceConverter else { return nil }
+        if !endOfStream && input.format == Self.speechTargetFormat { return input }
+        let capacity = AVAudioFrameCount(max(64, Double(max(1, input.frameLength)) * 24_000 / max(1, input.format.sampleRate) + 256))
+        guard let output = AVAudioPCMBuffer(pcmFormat: Self.speechTargetFormat, frameCapacity: capacity) else { return nil }
         var supplied = false; var error: NSError?
         converter.convert(to: output, error: &error) { _, status in
-            if supplied { status.pointee = .noDataNow; return nil }
+            if supplied || (endOfStream && input.frameLength == 0) { status.pointee = endOfStream ? .endOfStream : .noDataNow; return nil }
             supplied = true; status.pointee = .haveData; return input
         }
         return error == nil && output.frameLength > 0 ? output : nil
-    }
-    private func writeWav(_ values: [Float], to url: URL) throws {
+    }    private func writeWav(_ values: [Float], to url: URL) throws {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(values.count)), let channel = buffer.floatChannelData?[0] else { throw CocoaError(.fileWriteUnknown) }
         buffer.frameLength = AVAudioFrameCount(values.count)
