@@ -142,14 +142,14 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     func speechTest() {
         guard !running, !speechTesting else { return }
         speechTesting = true
-        guard !running else { return }
-        let session = AVAudioSession.sharedInstance()
+        let session = AVAudioSession.sharedInstance()()
         do {
             try session.setCategory(.playAndRecord, mode: audioMode, options: [.defaultToSpeaker])
             try session.setActive(true)
             try session.overrideOutputAudioPort(.speaker)
             let input = audio.inputNode
             input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0)) { _, _ in }
+            tapInstalled = true
             attachPlayerNodeIfNeeded()
             audio.prepare(); try audio.start()
         } catch { status = "朗读测试启动失败：\(error.localizedDescription)"; return }
@@ -313,8 +313,8 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         voiceConverter = nil
         let result: (TimeInterval, TimeInterval)? = await withCheckedContinuation { continuation in
             renderContinuation = continuation
-            renderStartTimeout = Task { [weak self] in try? await Task.sleep(for: .seconds(3)); guard !Task.isCancelled else { return }; self?.finishRender(nil) }
-            renderFinishTimeout = Task { [weak self] in try? await Task.sleep(for: .seconds(30)); guard !Task.isCancelled else { return }; self?.finishRender(nil) }
+            renderStartTimeout = Task { [weak self] in try? await Task.sleep(for: .seconds(3)); guard !Task.isCancelled else { return }; self?.finishRender(nil, timedOut: true) }
+            renderFinishTimeout = Task { [weak self] in try? await Task.sleep(for: .seconds(30)); guard !Task.isCancelled else { return }; self?.finishRender(nil, timedOut: true) }
             speech.write(utterance) { [weak self] buffer in
                 guard let self, let pcm = buffer as? AVAudioPCMBuffer else { return }
                 DispatchQueue.main.async {
@@ -336,7 +336,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         if scheduledBuffers == 1 { playerNode.play() }
     }
     private func finishRenderIfReady(callTime: TimeInterval) { guard renderDone, scheduledBuffers > 0, playedBuffers == scheduledBuffers else { return }; let started = ttsFirstSchedule ?? ProcessInfo.processInfo.systemUptime; finishRender((started - callTime, ProcessInfo.processInfo.systemUptime - callTime)) }
-    private func finishRender(_ value: (TimeInterval, TimeInterval)?) { guard let continuation = renderContinuation else { return }; if value == nil { speechTimedOut = true; playerNode.stop() }; renderContinuation = nil; renderStartTimeout?.cancel(); renderFinishTimeout?.cancel(); continuation.resume(returning: value); releaseSpeakingAfterDelay() }
+    private func finishRender(_ value: (TimeInterval, TimeInterval)?, timedOut: Bool = false) { guard let continuation = renderContinuation else { return }; if timedOut { speechTimedOut = true }; if value == nil { playerNode.stop() }; renderContinuation = nil; renderStartTimeout?.cancel(); renderFinishTimeout?.cancel(); continuation.resume(returning: value); releaseSpeakingAfterDelay() }
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         guard activeSpeechID == ObjectIdentifier(utterance) else { return }
         speechStartTimeout?.cancel(); speechStartTimeout = nil
@@ -414,7 +414,6 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     }
 
     private func renderBuffer(_ input: AVAudioPCMBuffer, endOfStream: Bool) -> AVAudioPCMBuffer? {
-        guard let converter = voiceConverter else { return nil }
         if !endOfStream && input.format == Self.speechTargetFormat { return input }
         guard !endOfStream || voiceConverter != nil else { return nil }
         if voiceConverter == nil { voiceConverter = AVAudioConverter(from: input.format, to: Self.speechTargetFormat) }
