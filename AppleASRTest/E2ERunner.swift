@@ -86,6 +86,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         try? Data((header + "\n").utf8).write(to: csvURL, options: .atomic)
         UIApplication.shared.isIdleTimerDisabled = true
         let session = AVAudioSession.sharedInstance()
+        var tapInstalled = false
         do {
             try session.setCategory(.playAndRecord, mode: audioMode, options: [.defaultToSpeaker])
             try session.setActive(true)
