@@ -37,6 +37,7 @@ func checkSegmenter(_ title: String, _ sentence: [Float]) {
     let composite = makeComposite(sentence)
     var outputs = segmenter.ingest(composite, silenceMs: 600)
     if outputs.isEmpty { outputs += segmenter.finishPending() }
+    if outputs.count != 1 { report("Segmenter DEBUG \(title): segments=" + outputs.map { "start=\(String(format: "%.3f", $0.startTime)),end=\(String(format: "%.3f", $0.endTime)),samples=\($0.samples.count)" }.joined(separator: "; ")) }
     check(outputs.count == 1, "\(title): expected one segment, got \(outputs.count)")
     let result = outputs[0]
     let firstAudible = result.samples.enumerated().first(where: { abs($0.element) > 0.004 })?.offset ?? -1
