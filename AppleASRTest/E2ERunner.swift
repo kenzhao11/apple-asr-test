@@ -86,7 +86,6 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         try? Data((header + "\n").utf8).write(to: csvURL, options: .atomic)
         UIApplication.shared.isIdleTimerDisabled = true
         let session = AVAudioSession.sharedInstance()
-        var tapInstalled = false
         do {
             try session.setCategory(.playAndRecord, mode: audioMode, options: [.defaultToSpeaker])
             try session.setActive(true)
@@ -144,6 +143,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         guard !running, !speechTesting else { return }
         speechTesting = true
         let session = AVAudioSession.sharedInstance()
+        var tapInstalled = false
         do {
             try session.setCategory(.playAndRecord, mode: audioMode, options: [.defaultToSpeaker])
             try session.setActive(true)
@@ -153,7 +153,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
             tapInstalled = true
             attachPlayerNodeIfNeeded()
             audio.prepare(); try audio.start()
-        } catch { status = "朗读测试启动失败：\(error.localizedDescription)"; return }
+        } catch { if tapInstalled { audio.inputNode.removeTap(onBus: 0) }; audio.stop(); speechTesting = false; status = "朗读测试启动失败：\(error.localizedDescription)"; return }
         status = "朗读测试中（\(micMode)）"
         let selectedMode = micMode
         Task { [weak self] in
