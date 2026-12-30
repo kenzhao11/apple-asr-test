@@ -4,7 +4,7 @@ import UIKit
 import Combine
 
 @MainActor
-final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynthesizerDelegate {
     @Published var running = false
     @Published var status = "未开始"
     @Published var transcript = ""
@@ -190,7 +190,12 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             }
         } catch { errorText = "asr_error: \(error.localizedDescription)" }
 
-        let row = ["\(number)", wav.lastPathComponent, modeAtStart, "\(silenceAtStart)", lang, original, translated, fmt(segment.samples), fmt(queueWait), asrDuration.map(fmt) ?? "", trFirst.map(fmt) ?? "", trFull.map(fmt) ?? "", ttsStart.map(fmt) ?? "", textElapsed.map(fmt) ?? "", firstCharElapsed.map(fmt) ?? "", voiceElapsed.map(fmt) ?? "", mem, errorText]
+        let row: [String] = [
+            String(number), wav.lastPathComponent, modeAtStart, String(silenceAtStart), lang, original, translated,
+            fmt(segment.samples), fmt(queueWait), asrDuration.map { fmt($0) } ?? "", trFirst.map { fmt($0) } ?? "",
+            trFull.map { fmt($0) } ?? "", ttsStart.map { fmt($0) } ?? "", textElapsed.map { fmt($0) } ?? "",
+            firstCharElapsed.map { fmt($0) } ?? "", voiceElapsed.map { fmt($0) } ?? "", mem, errorText
+        ]
         appendRow(row)
         await MainActor.run {
             self.rows.insert(Row(id: number, lang: lang, original: original, translated: translated, voiceTime: voiceElapsed.map(self.fmt) ?? "", error: errorText), at: 0)
