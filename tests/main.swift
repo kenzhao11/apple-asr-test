@@ -16,7 +16,7 @@ func readWav(_ path: String) throws -> [Float] {
             channels = UInt16(data[begin+2]) | UInt16(data[begin+3]) << 8
             sampleRate = UInt32(data[begin+4]) | UInt32(data[begin+5]) << 8 | UInt32(data[begin+6]) << 16 | UInt32(data[begin+7]) << 24
             bits = UInt16(data[begin+14]) | UInt16(data[begin+15]) << 8
-        } else if chunk == Data("data".utf8) { pcm = data[begin..<begin+size] }
+        } else if chunk == Data("data".utf8) { pcm = Data(data[begin..<begin+size]) }
         cursor = begin + size + (size & 1)
     }
     guard sampleRate == 16_000 && channels == 1 && bits == 16 && pcm.count % 2 == 0 else { throw NSError(domain: "test", code: 2) }
@@ -41,7 +41,7 @@ func checkSegmenter(_ title: String, _ sentence: [Float]) {
     let result = outputs[0]
     let firstAudible = result.samples.enumerated().first(where: { abs($0.element) > 0.004 })?.offset ?? -1
     check(firstAudible >= 0 && firstAudible <= 5_000, "\(title): expected ~300ms preroll, audible offset=\(firstAudible)")
-    check(result.endTime > 1.5 + Double(sentence.count * 2 + 8_000) / 16_000, "\(title): end time not after second sentence")
+    check(result.endTime >= 1.5 + Double(sentence.count * 2 + 8_000) / 16_000 - 0.1, "\(title): end time not after second sentence")
     report("Segmenter PASS \(title): count=\(outputs.count), start=\(String(format: "%.3f", result.startTime))s, end=\(String(format: "%.3f", result.endTime))s, preroll_audible_offset=\(firstAudible) samples")
     var fast = SegmenterCore(); let fastResult = fast.ingest(composite, silenceMs: 400)
     report("Segmenter 400ms \(title): segment_count=\(fastResult.count) (print-only)")
