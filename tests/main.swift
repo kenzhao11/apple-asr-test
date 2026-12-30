@@ -1,7 +1,8 @@
 import Foundation
 
-func fail(_ message: String) -> Never { fputs("ASSERTION FAILED: \(message)\n", stderr); exit(1) }
+func fail(_ message: String) -> Never { fputs("ASSERTION FAILED: \(message)\n", stderr); fflush(stderr); exit(1) }
 func check(_ condition: Bool, _ message: String) { if !condition { fail(message) } }
+func report(_ message: String) { print(message); fflush(stdout) }
 
 func readWav(_ path: String) throws -> [Float] {
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -41,14 +42,16 @@ func checkSegmenter(_ title: String, _ sentence: [Float]) {
     let firstAudible = result.samples.enumerated().first(where: { abs($0.element) > 0.004 })?.offset ?? -1
     check(firstAudible >= 0 && firstAudible <= 5_000, "\(title): expected ~300ms preroll, audible offset=\(firstAudible)")
     check(result.endTime > 1.5 + Double(sentence.count * 2 + 8_000) / 16_000, "\(title): end time not after second sentence")
-    print("Segmenter PASS \(title): count=\(outputs.count), start=\(String(format: "%.3f", result.startTime))s, end=\(String(format: "%.3f", result.endTime))s, preroll_audible_offset=\(firstAudible) samples")
+    report("Segmenter PASS \(title): count=\(outputs.count), start=\(String(format: "%.3f", result.startTime))s, end=\(String(format: "%.3f", result.endTime))s, preroll_audible_offset=\(firstAudible) samples")
     var fast = SegmenterCore(); let fastResult = fast.ingest(composite, silenceMs: 400)
-    print("Segmenter 400ms \(title): segment_count=\(fastResult.count) (print-only)")
+    report("Segmenter 400ms \(title): segment_count=\(fastResult.count) (print-only)")
 }
 
 let args = CommandLine.arguments
 check(args.count == 3, "usage: tests <zh wav> <en wav>")
+report("Loading fixture zh_01.mp3 -> 16k WAV")
 checkSegmenter("zh_01.mp3", try readWav(args[1]))
+report("Loading fixture en_01.mp3 -> 16k WAV")
 checkSegmenter("en_01.mp3", try readWav(args[2]))
 
 let mixed = "你好，could you help? 谢谢🙂"
@@ -65,5 +68,5 @@ while offset < bytes.count {
     _ = random.append(Array(bytes[offset..<min(offset + width, bytes.count)])); offset += width
 }
 check(random.finish() == mixed, "UTF-8 deterministic random chunks")
-print("UTF8 PASS: 1-byte, 2-byte, random chunks -> \(mixed)")
-print("ALL ASSERTIONS PASSED")
+report("UTF8 PASS: 1-byte, 2-byte, random chunks -> \(mixed)")
+report("ALL ASSERTIONS PASSED")
