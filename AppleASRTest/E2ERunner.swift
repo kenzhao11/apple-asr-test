@@ -65,10 +65,6 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     private var renderDone = false
     private var scheduledBuffers = 0
     private var playedBuffers = 0
-    @Published var speechTesting = false
-    private var renderDone = false
-    private var scheduledBuffers = 0
-    private var playedBuffers = 0
     private let header = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error,wall_end_s,audio_clock_s"
     private var csvURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).csv") }
     private var zipURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).zip") }
