@@ -44,7 +44,8 @@ func checkSegmenter(_ title: String, _ sentence: [Float]) {
     check(firstAudible >= 0 && firstAudible <= 5_000, "\(title): expected ~300ms preroll, audible offset=\(firstAudible)")
     check(result.endTime >= 1.5 + Double(sentence.count * 2 + 8_000) / 16_000 - 0.1, "\(title): end time not after second sentence")
     report("Segmenter PASS \(title): count=\(outputs.count), start=\(String(format: "%.3f", result.startTime))s, end=\(String(format: "%.3f", result.endTime))s, preroll_audible_offset=\(firstAudible) samples")
-    var fast = SegmenterCore(); let fastResult = fast.ingest(composite, silenceMs: 400)
+    var fast = SegmenterCore(); var fastResult = fast.ingest(composite, silenceMs: 400)
+    if fastResult.isEmpty { fastResult += fast.finishPending() }
     report("Segmenter 400ms \(title): segment_count=\(fastResult.count) (print-only)")
 }
 

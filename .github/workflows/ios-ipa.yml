@@ -89,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           swiftc AppleASRTest/UTF8StreamDecoder.swift AppleASRTest/SegmenterCore.swift tests/main.swift -o "$RUNNER_TEMP/realtime-core-tests"
-          "$RUNNER_TEMP/realtime-core-tests" tests/fixtures/zh_01_16k_mono.wav tests/fixtures/en_01_16k_mono.wav
+          "$RUNNER_TEMP/realtime-core-tests" tests/fixtures/zh_01_sentence_16k.wav tests/fixtures/en_01_sentence_16k.wav
 
       - name: Build Release for device
         run: |
