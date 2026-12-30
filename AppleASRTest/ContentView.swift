@@ -13,7 +13,7 @@ struct ContentView: View {
         ScrollView { VStack(spacing: 12) {
             Text("面对面中英互译 · 0.5.1 实时样机").font(.headline)
             Text("实时麦克风 → 断句 → Fun-ASR-Nano → 翻译 → 朗读").font(.footnote).foregroundStyle(.secondary)
-            HStack { Picker("麦克风模式", selection: $e2e.micMode) { Text("measurement").tag("measurement"); Text("voiceChat").tag("voiceChat") }; Picker("静音", selection: $e2e.silenceMs) { Text("400ms").tag(400); Text("600ms").tag(600); Text("800ms").tag(800) } }
+            HStack { Picker("麦克风模式", selection: $e2e.micMode) { Text("measurement").tag("measurement"); Text("voiceChat").tag("voiceChat") }; Picker("静音", selection: $e2e.silenceMs) { Text("600ms").tag(600); Text("800ms").tag(800); Text("1000ms").tag(1000) } }
             TextField("中转地址", text: $e2e.relayURL).textFieldStyle(.roundedBorder).keyboardType(.URL)
             Toggle("朗读译文", isOn: $e2e.ttsEnabled)
             Button(e2e.running ? "停止并处理队列" : "开始") { e2e.running ? e2e.stop() : e2e.start() }.buttonStyle(.borderedProminent)

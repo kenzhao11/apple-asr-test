@@ -11,7 +11,7 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var translation = ""
     @Published var log = ""
     @Published var micMode = "measurement"
-    @Published var silenceMs = 600
+    @Published var silenceMs = 1000
     @Published var relayURL = "http://192.168.0.4:8766/tr"
     @Published var ttsEnabled = true
     @Published var rows: [Row] = []
@@ -21,7 +21,8 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private let audio = AVAudioEngine()
     private let speech = AVSpeechSynthesizer()
     private let pipeline = E2EAudioPipeline()
-    private let workQueue = DispatchQueue(label: "com.kenzhao.appleasrtest.e2e-work", qos: .userInitiated)
+    private var audioContinuation: AsyncStream<[Float]>.Continuation?
+    private var audioConsumer: Task<Void, Never>?
     private let stateLock = NSLock()
     private var speaking = false
     private var acceptingAudio = false
@@ -33,8 +34,11 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var converter: AVAudioConverter?
     private var pending: [Task<Void, Never>] = []
     private var startContinuation: CheckedContinuation<TimeInterval?, Never>?
-    private var finishContinuation: CheckedContinuation<Void, Never>?
+    private var finishContinuation: CheckedContinuation<Bool, Never>?
     private var activeSpeechID: ObjectIdentifier?
+    private var speechStartTimeout: Task<Void, Never>?
+    private var speechFinishTimeout: Task<Void, Never>?
+    private var speechTimedOut = false
     private var speechCallTime: TimeInterval = 0
     private var delayedUnpause: DispatchWorkItem?
     private var noiseReady = false
@@ -50,7 +54,7 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func start() {
         guard !running else { return }
-        sessionName = Self.stamp(); modeAtStart = micMode; silenceAtStart = [400, 600, 800].contains(silenceMs) ? silenceMs : 600
+        sessionName = Self.stamp(); modeAtStart = micMode; silenceAtStart = [600, 800, 1000].contains(silenceMs) ? silenceMs : 1000
         sessionStart = ProcessInfo.processInfo.systemUptime; id = 0; rows = []; transcript = ""; translation = ""; log = ""; pending = []; noiseReady = false
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         modelReadyWaiters = []; modelLoadFailed = nil
@@ -63,19 +67,22 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             try session.overrideOutputAudioPort(.speaker)
         } catch { status = "音频会话失败：\(error.localizedDescription)"; UIApplication.shared.isIdleTimerDisabled = false; return }
         stateLock.lock(); acceptingAudio = true; speaking = false; stateLock.unlock()
-        Task { await pipeline.reset() }
         let input = audio.inputNode
+        let (stream, continuation) = AsyncStream.makeStream(of: [Float].self, bufferingPolicy: .unbounded)
+        audioContinuation = continuation
+        audioConsumer = Task { [weak self] in
+            guard let self else { return }
+            await self.pipeline.reset()
+            for await samples in stream { await self.consume(samples) }
+        }
         let format = input.outputFormat(forBus: 0)
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             guard let self else { return }
             let copy = Self.convertTo16k(buffer)
             guard !copy.isEmpty else { return }
-            self.stateLock.lock(); let allowed = self.acceptingAudio && !self.speaking; self.stateLock.unlock()
+            self.stateLock.lock(); let allowed = self.acceptingAudio; self.stateLock.unlock()
             guard allowed else { return }
-            self.workQueue.async { [weak self] in
-                guard let self else { return }
-                Task { await self.consume(copy) }
-            }
+            self.audioContinuation?.yield(copy)
         }
         audio.prepare()
         do { try audio.start(); running = true; status = "收音中（\(modeAtStart)，静音\(silenceAtStart)ms）; 加载 NC 模型…" }
@@ -94,9 +101,12 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         running = false
         stateLock.lock(); acceptingAudio = false; stateLock.unlock()
         audio.inputNode.removeTap(onBus: 0); audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
+        audioContinuation?.finish(); audioContinuation = nil
         status = "停止收音，处理队列…"
         Task { [weak self] in
             guard let self else { return }
+            await self.audioConsumer?.value
+            self.audioConsumer = nil
             let segments = await self.pipeline.finishPending()
             for segment in segments { await self.enqueue(segment) }
             for task in self.pending { await task.value }
@@ -145,7 +155,11 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         var errorText = ""
         var asrDuration: TimeInterval?
         do {
-            if !noiseReady { await withCheckedContinuation { modelReadyWaiters.append($0) } }
+            if !noiseReady {
+                await withCheckedContinuation { continuation in
+                    if noiseReady { continuation.resume() } else { modelReadyWaiters.append(continuation) }
+                }
+            }
             if let modelLoadFailed { throw NSError(domain: "FunASR", code: 1, userInfo: [NSLocalizedDescriptionKey: modelLoadFailed]) }
             let result = try await engine.recognize(url: wav)
             original = result.text; asrDuration = result.seconds; mem = fmt(result.memory)
@@ -169,7 +183,7 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
                             if let didStart = await speak(translated, voice: voice) {
                                 ttsStart = didStart - speechCallTime
                                 voiceElapsed = didStart - end
-                            } else { errorText = "tts_cancelled" }
+                            } else { errorText = speechTimedOut ? "tts_timeout" : "tts_cancelled" }
                         } else { errorText = "voice_nil" }
                     }
                 } catch { errorText = "translation_error: \(error.localizedDescription)" }
@@ -208,19 +222,42 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         await pipeline.setPaused(true)
         let utterance = AVSpeechUtterance(string: text); utterance.voice = voice
         activeSpeechID = ObjectIdentifier(utterance)
+        speechTimedOut = false
         let startTime = await withCheckedContinuation { continuation in
             startContinuation = continuation
             speechCallTime = ProcessInfo.processInfo.systemUptime
             finishContinuation = nil
             speech.speak(utterance)
+            speechStartTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self, self.startContinuation != nil else { return }
+                self.speechTimedOut = true
+                self.speech.stopSpeaking(at: .immediate)
+                self.startContinuation?.resume(returning: nil)
+                self.startContinuation = nil
+                self.releaseSpeakingAfterDelay()
+            }
         }
         guard let startTime else { return nil }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in finishContinuation = continuation }
-        return startTime
+        let finishedNormally = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            self.finishContinuation = continuation
+            self.speechFinishTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled, let self, self.finishContinuation != nil else { return }
+                self.speechTimedOut = true
+                self.speech.stopSpeaking(at: .immediate)
+                let continuation = self.finishContinuation
+                self.finishContinuation = nil
+                continuation?.resume(returning: false)
+                self.releaseSpeakingAfterDelay()
+            }
+        }
+        return finishedNormally ? startTime : nil
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         guard activeSpeechID == ObjectIdentifier(utterance) else { return }
+        speechStartTimeout?.cancel(); speechStartTimeout = nil
         log += "TTS didStart\n"
         startContinuation?.resume(returning: ProcessInfo.processInfo.systemUptime)
         startContinuation = nil
@@ -229,8 +266,16 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { guard activeSpeechID == ObjectIdentifier(utterance) else { return }; speechEnded(cancelled: false) }
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { guard activeSpeechID == ObjectIdentifier(utterance) else { return }; speechEnded(cancelled: true) }
     private func speechEnded(cancelled: Bool) {
+        speechStartTimeout?.cancel(); speechStartTimeout = nil
+        speechFinishTimeout?.cancel(); speechFinishTimeout = nil
         if let continuation = startContinuation { continuation.resume(returning: nil); startContinuation = nil }
-        finishContinuation?.resume(); finishContinuation = nil
+        let completion = finishContinuation; finishContinuation = nil
+        completion?.resume(returning: !cancelled)
+        releaseSpeakingAfterDelay()
+        if cancelled { log += "TTS didCancel\n" } else { log += "TTS didFinish\n" }
+    }
+
+    private func releaseSpeakingAfterDelay() {
         delayedUnpause?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -239,7 +284,6 @@ final class E2ERunner: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         delayedUnpause = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: work)
-        if cancelled { log += "TTS didCancel\n" } else { log += "TTS didFinish\n" }
     }
 
     func upload() async {
