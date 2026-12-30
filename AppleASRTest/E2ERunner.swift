@@ -61,11 +61,11 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     private var modelLoadFailed: String?
     private var renderHasAudio = false
     private var renderFinished = false
-    private var speechTesting = false
+    @Published var speechTesting = false
     private var renderDone = false
     private var scheduledBuffers = 0
     private var playedBuffers = 0
-    private var speechTesting = false
+    @Published var speechTesting = false
     private var renderDone = false
     private var scheduledBuffers = 0
     private var playedBuffers = 0
