@@ -27,6 +27,24 @@ func noise(_ count: Int) -> [Float] {
     return (0..<count).map { _ in value = value &* 2862933555777941757 &+ 3037000493; return Float((Double((value >> 33) & 65535) / 32767.5 - 1) * 0.00316227766) }
 }
 func composite(_ sentence: [Float]) -> [Float] { noise(24_000) + sentence + Array(repeating: 0, count: 8_000) + sentence + Array(repeating: 0, count: 32_000) }
+func roomComposite(_ sentence: [Float]) -> ([Float], Double) {
+    var source = Array(repeating: Float(0), count: 24_000) + sentence + Array(repeating: Float(0), count: 8_000) + sentence + Array(repeating: Float(0), count: 48_000)
+    var state: UInt64 = 0x4f1bbcdc
+    for i in source.indices {
+        state = state &* 2862933555777941757 &+ 3037000493
+        let uniform = Double((state >> 33) & 65535) / 32767.5 - 1
+        source[i] += Float(uniform * 0.0005011872 * 1.7320508)
+    }
+    for start in stride(from: 0, to: source.count, by: 11_200) {
+        let end = min(source.count, start + 640)
+        for i in start..<end {
+            state = state &* 2862933555777941757 &+ 3037000493
+            let uniform = Double((state >> 33) & 65535) / 32767.5 - 1
+            source[i] += Float(uniform * 0.0012589254 * 1.7320508)
+        }
+    }
+    return (source, Double(24_000 + sentence.count + 8_000 + sentence.count) / 16_000)
+}
 func sliceMatches(_ actual: [Float], source: [Float], startTime: Double) -> Bool {
     let start = Int((startTime * 16_000).rounded())
     guard start >= 0, start + actual.count <= source.count else { return false }
@@ -49,6 +67,14 @@ func checkSentence(_ title: String, _ sentence: [Float], endRange: ClosedRange<D
         if parts.isEmpty { parts += probe.finishPending() }
         report("Segmenter OBSERVE \(title) \(threshold)ms: count=\(parts.count), cuts=[\(describe(parts))]")
     }
+    let (roomSource, expectedEnd) = roomComposite(sentence)
+    var roomCore = SegmenterCore()
+    let roomParts = roomCore.ingest(roomSource, silenceMs: 1000)
+    let pendingRoomParts = roomCore.finishPending()
+    check(roomParts.count == 1 && pendingRoomParts.isEmpty, "\(title) room-noise 1000ms expected one automatic segment, got \(roomParts.count) automatic and \(pendingRoomParts.count) pending")
+    check(roomParts[0].endTime - roomParts[0].startTime < 15, "\(title) room-noise hit max-duration cap")
+    check((expectedEnd - 0.5...expectedEnd + 0.3).contains(roomParts[0].endTime), "\(title) room-noise end expected around \(expectedEnd), got \(roomParts[0].endTime)")
+    report("Segmenter PASS \(title) room-noise 1000ms: count=\(roomParts.count), expected_sentence_end=\(String(format: "%.3f", expectedEnd))s, end=\(String(format: "%.3f", roomParts[0].endTime))s")
 }
 
 let args = CommandLine.arguments

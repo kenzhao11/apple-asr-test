@@ -15,7 +15,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     @Published var relayURL = "http://192.168.0.4:8766/tr"
     @Published var ttsEnabled = true
     @Published var rows: [Row] = []
-    struct Row: Identifiable { let id: Int; let lang: String; let original: String; let translated: String; let voiceTime: String; let error: String }
+    struct Row: Identifiable { let id: Int; let lang: String; let original: String; let translated: String; let segmentTime: String; let voiceTime: String; let error: String }
 
     private let engine = NanoEngine()
     private let audio = AVAudioEngine()
@@ -32,9 +32,24 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     private var silenceAtStart = 600
     private var sessionName = ""
     private var converter: AVAudioConverter?
+    private var inputFormat: AVAudioFormat?
+    private var firstTapAudioSeen = false
+    private var inputFrames: Int64 = 0
+    private var outputSamples: Int64 = 0
+    private var lastAudioReport = 0.0
+    private var firstTapWall: TimeInterval?
+    private var wallClockByAudioSample: [(Int64, TimeInterval)] = []
+    private var voiceConverter: AVAudioConverter?
     private var pending: [Task<Void, Never>] = []
     private var startContinuation: CheckedContinuation<TimeInterval?, Never>?
     private var finishContinuation: CheckedContinuation<Bool, Never>?
+    private var renderContinuation: CheckedContinuation<(TimeInterval, TimeInterval)?, Never>?
+    private var renderStartTimeout: Task<Void, Never>?
+    private var renderFinishTimeout: Task<Void, Never>?
+    private var playerNode = AVAudioPlayerNode()
+    private var ttsBufferCount = 0
+    private var ttsFrameCount: AVAudioFramePosition = 0
+    private var ttsFirstSchedule: TimeInterval?
     private var activeSpeechID: ObjectIdentifier?
     private var speechStartTimeout: Task<Void, Never>?
     private var speechFinishTimeout: Task<Void, Never>?
@@ -44,28 +59,32 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     private var noiseReady = false
     private var modelReadyWaiters: [CheckedContinuation<Void, Never>] = []
     private var modelLoadFailed: String?
-    private let header = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error"
+    private let header = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error,wall_end_s,audio_clock_s"
     private var csvURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).csv") }
     private var zipURL: URL { docs.appendingPathComponent("e2e5_\(sessionName).zip") }
     private var outDir: URL { docs.appendingPathComponent("e2e5_\(sessionName)") }
     private var docs: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    private var audioMode: AVAudioSession.Mode { micMode == "voiceChat" ? .voiceChat : (micMode == "default" ? .default : .measurement) }
+    private static let captureTargetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
     override init() { super.init(); speech.delegate = self }
 
     func start() {
         guard !running else { return }
         sessionName = Self.stamp(); modeAtStart = micMode; silenceAtStart = [600, 800, 1000].contains(silenceMs) ? silenceMs : 1000
-        sessionStart = ProcessInfo.processInfo.systemUptime; id = 0; rows = []; transcript = ""; translation = ""; log = ""; pending = []; noiseReady = false
+        sessionStart = 0; firstTapWall = nil; firstTapAudioSeen = false; inputFrames = 0; outputSamples = 0; wallClockByAudioSample = []; lastAudioReport = ProcessInfo.processInfo.systemUptime; id = 0; rows = []; transcript = ""; translation = ""; log = ""; pending = []; noiseReady = false
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         modelReadyWaiters = []; modelLoadFailed = nil
         try? Data((header + "\n").utf8).write(to: csvURL, options: .atomic)
         UIApplication.shared.isIdleTimerDisabled = true
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: micMode == "voiceChat" ? .voiceChat : .measurement, options: [.defaultToSpeaker])
+            try session.setCategory(.playAndRecord, mode: audioMode, options: [.defaultToSpeaker])
             try session.setActive(true)
             try session.overrideOutputAudioPort(.speaker)
         } catch { status = "音频会话失败：\(error.localizedDescription)"; UIApplication.shared.isIdleTimerDisabled = false; return }
+        let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+        log = "route=\(route) outputVolume=\(session.outputVolume) mode=\(modeAtStart)\\n"
         stateLock.lock(); acceptingAudio = true; speaking = false; stateLock.unlock()
         let input = audio.inputNode
         let (stream, continuation) = AsyncStream.makeStream(of: [Float].self, bufferingPolicy: .unbounded)
@@ -76,13 +95,28 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
             for await samples in stream { await self.consume(samples) }
         }
         let format = input.outputFormat(forBus: 0)
+        inputFormat = format
+        converter = AVAudioConverter(from: format, to: Self.captureTargetFormat)
+        guard converter != nil else { status = "无法创建 16kHz 音频转换器"; acceptingAudio = false; UIApplication.shared.isIdleTimerDisabled = false; return }
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             guard let self else { return }
-            let copy = Self.convertTo16k(buffer)
-            guard !copy.isEmpty else { return }
-            self.stateLock.lock(); let allowed = self.acceptingAudio; self.stateLock.unlock()
-            guard allowed else { return }
-            self.audioContinuation?.yield(copy)
+            Self.conversionQueue.sync {
+                guard let converted = self.convertTo16k(buffer, eos: false) else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                if !self.firstTapAudioSeen {
+                    self.firstTapAudioSeen = true
+                    self.firstTapWall = now
+                    self.sessionStart = now - Double(buffer.frameLength) / buffer.format.sampleRate
+                }
+                self.inputFrames += Int64(buffer.frameLength); self.outputSamples += Int64(converted.count)
+                self.wallClockByAudioSample.append((self.outputSamples, now - self.sessionStart))
+                if now - self.lastAudioReport >= 10 {
+                    self.lastAudioReport = now
+                    self.log += String(format: "audio_clock input=%.3fs output=%.3fs wall=%.3fs\\n", Double(self.inputFrames)/buffer.format.sampleRate, Double(self.outputSamples)/16000, now-(self.firstTapWall ?? now))
+                }
+                self.stateLock.lock(); let allowed = self.acceptingAudio; self.stateLock.unlock()
+                if allowed && !converted.isEmpty { self.audioContinuation?.yield(converted) }
+            }
         }
         audio.prepare()
         do { try audio.start(); running = true; status = "收音中（\(modeAtStart)，静音\(silenceAtStart)ms）; 加载 NC 模型…" }
@@ -100,7 +134,15 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         guard running else { return }
         running = false
         stateLock.lock(); acceptingAudio = false; stateLock.unlock()
-        audio.inputNode.removeTap(onBus: 0); audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
+        audio.inputNode.removeTap(onBus: 0)
+        audio.stop()
+        Self.conversionQueue.sync {
+            if let tail = self.convertTo16k(eos: true), !tail.isEmpty {
+                self.outputSamples += Int64(tail.count)
+                self.audioContinuation?.yield(tail)
+            }
+        }
+        UIApplication.shared.isIdleTimerDisabled = false
         audioContinuation?.finish(); audioContinuation = nil
         status = "停止收音，处理队列…"
         Task { [weak self] in
@@ -124,12 +166,12 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         id += 1
         let number = id
         guard !segment.tooShort else {
-            appendRow(["\(number)", "", modeAtStart, "\(silenceAtStart)", "", "", "", fmt(segment.samples), "", "", "", "", "", "", "", "", "", "too_short"])
+            appendRow(["\(number)", "", modeAtStart, "\(silenceAtStart)", "", "", "", fmt(segment.samples), "", "", "", "", "", "", "", "", "", "too_short", "", ""])
             return
         }
         let wav = outDir.appendingPathComponent("\(number).wav")
         do { try writeWav(segment.samples, to: wav) }
-        catch { appendRow(["\(number)", wav.lastPathComponent, modeAtStart, "\(silenceAtStart)", "", "", "", fmt(segment.samples), "", "", "", "", "", "", "", "", "", "wav_write: \(error.localizedDescription)"]); return }
+        catch { appendRow(["\(number)", wav.lastPathComponent, modeAtStart, "\(silenceAtStart)", "", "", "", fmt(segment.samples), "", "", "", "", "", "", "", "", "", "wav_write: \(error.localizedDescription)", "", ""]); return }
         let queuedAt = ProcessInfo.processInfo.systemUptime
         let predecessor = pending.last
         let task = Task { [weak self] in
@@ -142,6 +184,8 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     private func process(number: Int, segment: E2ESegment, wav: URL, queuedAt: TimeInterval) async {
         let queueWait = ProcessInfo.processInfo.systemUptime - queuedAt
         let end = sessionStart + segment.endTime
+        let audioEnd = segment.endTime
+        let wallEnd = wallClockByAudioSample.first(where: { Double($0.0) / 16_000 >= audioEnd })?.1 ?? audioEnd
         var lang = ""
         var original = ""
         var translated = ""
@@ -194,11 +238,11 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
             String(number), wav.lastPathComponent, modeAtStart, String(silenceAtStart), lang, original, translated,
             fmt(segment.samples), fmt(queueWait), asrDuration.map { fmt($0) } ?? "", trFirst.map { fmt($0) } ?? "",
             trFull.map { fmt($0) } ?? "", ttsStart.map { fmt($0) } ?? "", textElapsed.map { fmt($0) } ?? "",
-            firstCharElapsed.map { fmt($0) } ?? "", voiceElapsed.map { fmt($0) } ?? "", mem, errorText
+            firstCharElapsed.map { fmt($0) } ?? "", voiceElapsed.map { fmt($0) } ?? "", mem, errorText, fmt(wallEnd), fmt(audioEnd)
         ]
         appendRow(row)
         await MainActor.run {
-            self.rows.insert(Row(id: number, lang: lang, original: original, translated: translated, voiceTime: voiceElapsed.map(self.fmt) ?? "", error: errorText), at: 0)
+            self.rows.insert(Row(id: number, lang: lang, original: original, translated: translated, segmentTime: self.fmt(segment.samples), voiceTime: voiceElapsed.map(self.fmt) ?? "", error: errorText), at: 0)
             if self.rows.count > 20 { self.rows.removeLast(self.rows.count - 20) }
         }
     }
@@ -312,20 +356,28 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     }
 
     private static let conversionQueue = DispatchQueue(label: "com.kenzhao.appleasrtest.e2e-convert", qos: .userInitiated)
-    private static func convertTo16k(_ buffer: AVAudioPCMBuffer) -> [Float] {
-        conversionQueue.sync {
-        let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
-        guard let converter = AVAudioConverter(from: buffer.format, to: target) else { return [] }
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16_000 / buffer.format.sampleRate + 64)
-        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return [] }
-        var error: NSError?; var provided = false
+    private func convertTo16k(_ buffer: AVAudioPCMBuffer, eos: Bool) -> [Float]? {
+        guard let converter, let inputFormat else { return nil }
+        return convertTo16k(buffer, converter: converter, inputFormat: inputFormat, eos: eos)
+    }
+
+    private func convertTo16k(eos: Bool) -> [Float]? {
+        guard let converter, let inputFormat else { return nil }
+        guard let empty = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: 1) else { return nil }
+        empty.frameLength = 0
+        return convertTo16k(empty, converter: converter, inputFormat: inputFormat, eos: eos)
+    }
+
+    private func convertTo16k(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, inputFormat: AVAudioFormat, eos: Bool) -> [Float]? {
+        let capacity = AVAudioFrameCount(max(64, Double(max(1, buffer.frameLength)) * 16_000 / inputFormat.sampleRate + 256))
+        guard let output = AVAudioPCMBuffer(pcmFormat: Self.captureTargetFormat, frameCapacity: capacity) else { return nil }
+        var supplied = false; var error: NSError?
         converter.convert(to: output, error: &error) { _, status in
-            if provided { status.pointee = .noDataNow; return nil }
-            provided = true; status.pointee = .haveData; return buffer
+            if supplied || (eos && buffer.frameLength == 0) { status.pointee = eos ? .endOfStream : .noDataNow; return nil }
+            supplied = true; status.pointee = .haveData; return buffer
         }
-        guard error == nil, let data = output.floatChannelData?[0] else { return [] }
-        return Array(UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
-        }
+        guard error == nil, let channel = output.floatChannelData?[0] else { return nil }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
     }
 
     private func writeWav(_ values: [Float], to url: URL) throws {

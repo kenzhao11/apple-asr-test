@@ -13,6 +13,7 @@ actor E2EAudioPipeline {
     func ingest(_ input: [Float], silenceMs: Int) -> [E2ESegment] {
         core.ingest(input, silenceMs: silenceMs).map { E2ESegment(samples: $0.samples, endTime: $0.endTime, tooShort: $0.tooShort) }
     }
+    func currentElapsedSamples() -> Int64 { core.elapsedSamples }
     func finishPending() -> [E2ESegment] {
         core.finishPending().map { E2ESegment(samples: $0.samples, endTime: $0.endTime, tooShort: $0.tooShort) }
     }

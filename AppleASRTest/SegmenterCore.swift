@@ -17,6 +17,11 @@ struct SegmenterCore {
     private var startTime: Double = 0
     private var lastVoicedEnd: Double = 0
     private var silenceStart: Double?
+    private var referenceBins: [Int] = Array(repeating: 0, count: 241)
+    private var referenceFrameCount = 0
+    private var voicedRun = 0
+    private let voiceMarginDb = 30.0
+    private let voicedRunRequired = 3
     private var warmupCount = 0
     private var noiseReady = false
     private var paused = false
@@ -26,10 +31,10 @@ struct SegmenterCore {
 
     mutating func reset() {
         elapsedSamples = 0; noiseFrames.removeAll(); preRoll.removeAll(); active.removeAll()
-        opened = false; highFrames = 0; startTime = 0; lastVoicedEnd = 0; silenceStart = nil; warmupCount = 0; noiseReady = false; paused = false
+        opened = false; highFrames = 0; startTime = 0; lastVoicedEnd = 0; silenceStart = nil; referenceBins = Array(repeating: 0, count: 241); referenceFrameCount = 0; voicedRun = 0; activeFrameHistory.removeAll(); warmupCount = 0; noiseReady = false; paused = false
     }
-    mutating func pause() { paused = true; preRoll.removeAll(keepingCapacity: true); active.removeAll(keepingCapacity: true); opened = false; highFrames = 0; silenceStart = nil }
-    mutating func resume() { paused = false; preRoll.removeAll(keepingCapacity: true); active.removeAll(keepingCapacity: true); opened = false; highFrames = 0; silenceStart = nil }
+    mutating func pause() { paused = true; preRoll.removeAll(keepingCapacity: true); active.removeAll(keepingCapacity: true); opened = false; highFrames = 0; silenceStart = nil; activeFrameHistory.removeAll(keepingCapacity: true); referenceBins = Array(repeating: 0, count: 241); referenceFrameCount = 0; voicedRun = 0 }
+    mutating func resume() { paused = false; preRoll.removeAll(keepingCapacity: true); active.removeAll(keepingCapacity: true); opened = false; highFrames = 0; silenceStart = nil; activeFrameHistory.removeAll(keepingCapacity: true); referenceBins = Array(repeating: 0, count: 241); referenceFrameCount = 0; voicedRun = 0 }
 
     mutating func ingest(_ input: [Float], silenceMs: Int) -> [SegmenterOutput] {
         var result: [SegmenterOutput] = []; var offset = 0
@@ -49,20 +54,27 @@ struct SegmenterCore {
                 if preRoll.count > preRollSize { preRoll.removeFirst(preRoll.count - preRollSize) }
                 if db >= noiseFloor + 10 {
                     highFrames += 1
+                    activeFrameHistory.append(db)
+                    if activeFrameHistory.count > 8 { activeFrameHistory.removeFirst() }
                     if highFrames >= 8 {
                         opened = true
+                        referenceBins = Array(repeating: 0, count: 241); referenceFrameCount = 0; voicedRun = 0
+                        for value in activeFrameHistory { addReference(value) }
                         active = preRoll
                         startTime = max(0, frameEnd - Double(preRoll.count) / 16_000)
                         preRoll.removeAll(keepingCapacity: true); lastVoicedEnd = frameEnd; silenceStart = nil
                     }
-                } else { highFrames = 0 }
+                } else { highFrames = 0; activeFrameHistory.removeAll(keepingCapacity: true) }
                 continue
             }
             active.append(contentsOf: frame)
-            if db >= noiseFloor + 6 { lastVoicedEnd = frameEnd; silenceStart = nil }
+            addReference(db)
+            let voiced = db >= max(noiseFloor + 6, referenceLevel - voiceMarginDb)
+            if voiced { voicedRun += 1 } else { voicedRun = 0 }
+            if voicedRun >= voicedRunRequired { lastVoicedEnd = frameEnd; silenceStart = nil }
             else if silenceStart == nil { silenceStart = frameStart }
-            if let silenceStart, frameEnd - lastVoicedEnd >= Double(silenceMs) / 1_000 {
-                result.append(finish(end: silenceStart)); continue
+            if frameEnd - lastVoicedEnd >= Double(silenceMs) / 1_000 {
+                result.append(finish(end: lastVoicedEnd)); continue
             }
             if active.count >= maxSize { result.append(finish(end: frameStart)) }
         }
@@ -72,6 +84,17 @@ struct SegmenterCore {
     mutating func finishPending() -> [SegmenterOutput] {
         guard opened, !active.isEmpty else { return [] }
         return [finish(end: lastVoicedEnd)]
+    }
+    private var activeFrameHistory: [Double] = []
+    private var referenceLevel: Double {
+        guard referenceFrameCount > 0 else { return -50 }
+        let target = Int(ceil(Double(referenceFrameCount) * 0.95)); var total = 0
+        for index in referenceBins.indices { total += referenceBins[index]; if total >= target { return Double(index) * 0.5 - 120 } }
+        return 0
+    }
+    private mutating func addReference(_ db: Double) {
+        let index = min(240, max(0, Int(((db + 120) * 2).rounded())))
+        referenceBins[index] += 1; referenceFrameCount += 1
     }
     private var noiseFloor: Double {
         guard !noiseFrames.isEmpty else { return -50 }
@@ -86,7 +109,7 @@ struct SegmenterCore {
         let duration = max(0, end - startTime)
         let output = SegmenterOutput(samples: samples, startTime: startTime, endTime: end, tooShort: duration < 0.3)
         opened = false; active.removeAll(keepingCapacity: true); preRoll.removeAll(keepingCapacity: true)
-        highFrames = 0; silenceStart = nil; startTime = 0
+        highFrames = 0; silenceStart = nil; startTime = 0; referenceBins = Array(repeating: 0, count: 241); referenceFrameCount = 0; voicedRun = 0
         return output
     }
 }
