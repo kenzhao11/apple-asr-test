@@ -142,7 +142,7 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
     func speechTest() {
         guard !running, !speechTesting else { return }
         speechTesting = true
-        let session = AVAudioSession.sharedInstance()()
+        let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: audioMode, options: [.defaultToSpeaker])
             try session.setActive(true)
