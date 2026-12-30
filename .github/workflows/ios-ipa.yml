@@ -129,7 +129,7 @@ jobs:
           VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")"
           BUILD="$(plutil -extract CFBundleVersion raw "$APP/Info.plist")"
           DATE="$(date +%Y%m%d)"
-          IPA="AppleASRTest-0.5.2-${DATE}-unsigned.ipa"
+          IPA="AppleASRTest-${VERSION}-${DATE}-unsigned.ipa"
           echo "IPA_FILE=$IPA" >> "$GITHUB_ENV"
           echo "IPA_NAME=${IPA%.ipa}" >> "$GITHUB_ENV"
           rm -rf Payload

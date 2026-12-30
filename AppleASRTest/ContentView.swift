@@ -11,7 +11,7 @@ struct ContentView: View {
     }
     private var e2eView: some View {
         ScrollView { VStack(spacing: 12) {
-            Text("面对面中英互译 · 0.5.2 实时样机").font(.headline)
+            Text("面对面中英互译 · 0.5.3 实时样机").font(.headline)
             Text("实时麦克风 → 断句 → Fun-ASR-Nano → 翻译 → 朗读").font(.footnote).foregroundStyle(.secondary)
             HStack { Picker("麦克风模式", selection: $e2e.micMode) { Text("measurement").tag("measurement"); Text("default").tag("default"); Text("voiceChat").tag("voiceChat") }; Picker("静音", selection: $e2e.silenceMs) { Text("600ms").tag(600); Text("800ms").tag(800); Text("1000ms").tag(1000) } }
             TextField("中转地址", text: $e2e.relayURL).textFieldStyle(.roundedBorder).keyboardType(.URL)
