@@ -2,7 +2,13 @@ package com.kenzhao.facetranslate.test
 
 import kotlin.math.*
 
-data class Segment(val samples: FloatArray, val startTime: Double, val endTime: Double, val tooShort: Boolean)
+data class Segment(
+    val samples: FloatArray,
+    val startTime: Double,
+    val endTime: Double,
+    val tooShort: Boolean,
+    val noiseFloorDb: Double = Double.NaN,
+)
 
 class SegmenterCore {
     var elapsedSamples = 0L
@@ -11,6 +17,7 @@ class SegmenterCore {
     private val preRoll = ArrayDeque<Float>()
     private val active = ArrayList<Float>()
     private var opened = false
+    private var openedNoiseFloor = Double.NaN
     private var highFrames = 0
     private var startTime = 0.0
     private var lastVoicedEnd = 0.0
@@ -100,6 +107,7 @@ class SegmenterCore {
                     while (activeFrameHistory.size > 8) activeFrameHistory.removeFirst()
                     if (highFrames >= 8) {
                         opened = true
+                        openedNoiseFloor = noiseFloor
                         referenceBins.fill(0)
                         referenceFrameCount = 0
                         voicedRun = 0
@@ -165,8 +173,9 @@ class SegmenterCore {
         val trailing = max(0, ((samples.size / 16000.0 - max(0.0, end - startTime)) * 16000).toInt())
         val trimmed = if (trailing > 0 && trailing < samples.size) samples.copyOf(samples.size - trailing) else samples
         val duration = max(0.0, end - startTime)
-        val output = Segment(trimmed, startTime, end, duration < 0.3)
+        val output = Segment(trimmed, startTime, end, duration < 0.3, openedNoiseFloor)
         opened = false
+        openedNoiseFloor = Double.NaN
         active.clear()
         preRoll.clear()
         highFrames = 0
@@ -175,6 +184,7 @@ class SegmenterCore {
         referenceBins.fill(0)
         referenceFrameCount = 0
         voicedRun = 0
+        openedNoiseFloor = Double.NaN
         return output
     }
 }

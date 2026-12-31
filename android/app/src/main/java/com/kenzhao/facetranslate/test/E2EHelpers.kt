@@ -1,0 +1,37 @@
+package com.kenzhao.facetranslate.test
+
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.log10
+import kotlin.math.sqrt
+
+const val E2E_HEADER = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error,wall_end_s,audio_clock_s,seg_peak,seg_p95_db,noise_floor_db"
+
+fun e2eEnd(sessionStart: Double, wall: Double?, audioEnd: Double): Pair<Double, Boolean> =
+    if (wall == null) sessionStart + audioEnd to true else sessionStart + wall to false
+
+fun isSilenceText(text: String): Boolean {
+    val normalized = text.trim().lowercase(Locale.ROOT)
+    if (normalized.replace(Regex("[\\p{P}\\p{S}\\s]"), "").isEmpty()) return true
+    return Regex("[\\s\\p{P}\\p{S}]*(?:/\\s*sil|sil)(?:[\\s\\p{P}\\p{S}]+(?:/\\s*sil|sil))*[\\s\\p{P}\\p{S}]*")
+        .matches(normalized)
+}
+
+data class SegmentFeatures(val peak: Double, val p95Db: Double)
+
+fun segmentFeatures(samples: FloatArray): SegmentFeatures {
+    var peak = 0.0
+    for (sample in samples) peak = maxOf(peak, kotlin.math.abs(sample.toDouble()))
+    val levels = samples.asList().chunked(320).filter { it.size == 320 }.map { frame ->
+        var energy = 0.0
+        for (sample in frame) energy += sample.toDouble() * sample
+        20.0 * log10(maxOf(sqrt(energy / 320), 1e-5))
+    }.sorted()
+    val p95 = if (levels.isEmpty()) Double.NaN else levels[(ceil(0.95 * levels.size).toInt() - 1).coerceIn(levels.indices)]
+    return SegmentFeatures(peak, p95)
+}
+
+fun diagnosticNumber(value: Double): String = if (value.isNaN()) "" else String.format(Locale.US, "%.3f", value)
+
+fun appendError(current: String, next: String): String =
+    if (current.isEmpty()) next else "$current;$next"
