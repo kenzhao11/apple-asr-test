@@ -1,11 +1,16 @@
 package com.kenzhao.facetranslate.test
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.os.Bundle
 import android.os.Debug
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,12 +27,12 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { BatchRecognitionScreen() }
+        setContent { E2ERoot() }
     }
 
     @Composable
-    private fun BatchRecognitionScreen() {
-        var tab by remember { mutableIntStateOf(1) }
+    private fun E2ERoot() {
+        var tab by remember { mutableIntStateOf(0) }
         var method by remember { mutableStateOf(DEFAULT_ENGINE) }
         var busy by remember { mutableStateOf(false) }
         var csv by remember { mutableStateOf("") }
@@ -35,15 +40,17 @@ class MainActivity : ComponentActivity() {
         var status by remember { mutableStateOf("就绪") }
         var errors by remember { mutableStateOf("") }
         val scope = rememberCoroutineScope()
+        val runner = remember { E2ERunner(this, scope) }
+        DisposableEffect(runner) { onDispose { runner.close() } }
         MaterialTheme {
             Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
                 TabRow(tab) {
                     listOf("实时样机", "批量识别").forEachIndexed { index, title ->
-                        Tab(tab == index, { tab = index }, enabled = !busy, text = { Text(title) })
+                        Tab(tab == index, { tab = index }, enabled = !busy && !runner.busy, text = { Text(title) })
                     }
                 }
                 if (tab == 0) {
-                    Text("请切换到批量识别进行取证")
+                    Realtime(runner)
                 } else Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
                     Row {
                         for (option in listOf("NANO", "SV")) {
@@ -98,6 +105,57 @@ class MainActivity : ComponentActivity() {
                     Text(csv, style = MaterialTheme.typography.bodySmall)
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun Realtime(runner: E2ERunner) {
+        val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) runner.start(false) else runner.fail("麦克风权限未授权")
+        }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("面对面中英互译 · 实时样机", style = MaterialTheme.typography.titleLarge)
+            Text("麦克风模式")
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (mode in listOf("measurement", "default", "voiceChat")) {
+                    FilterChip(runner.mode == mode, { runner.mode = mode }, { Text(mode) }, enabled = !runner.busy)
+                }
+            }
+            Text("静音")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (ms in listOf(600, 800, 1000)) {
+                    FilterChip(runner.silence == ms, { runner.silence = ms }, { Text("${ms}ms") }, enabled = !runner.busy)
+                }
+            }
+            OutlinedTextField(runner.relay, { runner.relay = it }, Modifier.fillMaxWidth(),
+                label = { Text("中转地址") }, singleLine = true, enabled = !runner.busy)
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Checkbox(runner.readAloud, { runner.readAloud = it }, enabled = !runner.busy)
+                Text("朗读译文")
+            }
+            OutlinedButton(runner::speechTest, enabled = !runner.busy) { Text("朗读测试") }
+            OutlinedButton({ runner.start(true) }, enabled = !runner.busy) { Text("用录音文件测试") }
+            Button(onClick = {
+                val mic = Manifest.permission.RECORD_AUDIO
+                when {
+                    runner.running -> runner.stop()
+                    checkSelfPermission(mic) == PackageManager.PERMISSION_GRANTED -> runner.start(false)
+                    else -> permission.launch(mic)
+                }
+            }, enabled = !runner.processing && !runner.speechTesting) {
+                Text(if (runner.running) "停止并处理队列" else "开始")
+            }
+            Text(runner.status)
+            Text("原文")
+            Text(runner.transcript)
+            Text("译文")
+            Text(runner.translation, style = MaterialTheme.typography.titleLarge)
+            OutlinedButton(runner::uploadResults, enabled = !runner.busy && runner.canUpload) { Text("上传 CSV + WAV ZIP") }
+            Text("最近分段（最多 20）")
+            if (runner.rows.isEmpty()) Text("暂无分段")
+            for (row in runner.rows) Text(row)
+            Text(runner.log, style = MaterialTheme.typography.bodySmall)
         }
     }
 

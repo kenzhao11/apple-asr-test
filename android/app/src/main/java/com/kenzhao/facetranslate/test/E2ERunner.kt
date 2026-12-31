@@ -1,0 +1,309 @@
+package com.kenzhao.facetranslate.test
+
+import android.view.WindowManager
+import androidx.compose.runtime.*
+import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.*
+
+private const val HEADER = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error,wall_end_s,audio_clock_s"
+
+class E2ERunner(private val activity: MainActivity, private val scope: CoroutineScope) {
+    var mode by mutableStateOf("measurement")
+    var silence by mutableIntStateOf(1000)
+    var relay by mutableStateOf("http://192.168.0.4:8766/tr")
+    var readAloud by mutableStateOf(true)
+    var running by mutableStateOf(false)
+    var processing by mutableStateOf(false)
+    var speechTesting by mutableStateOf(false)
+    val busy get() = running || processing || speechTesting
+    var status by mutableStateOf("未开始")
+    var transcript by mutableStateOf("")
+    var translation by mutableStateOf("")
+    var log by mutableStateOf("")
+    val rows = mutableStateListOf<String>()
+    private val speech = Speech(activity, ::record)
+    private val engine: AsrEngine = SherpaAsrEngine(activity, DEFAULT_ENGINE)
+    private val core = SegmenterCore()
+    private var input: Job? = null
+    private var pending: Job? = null
+    private lateinit var model: Deferred<Result<Unit>>
+    private var sessionStart = 0.0
+    private var lastReport = 0.0
+    private val wallClockByAudioSample = java.util.TreeMap<Long, Double>()
+    private var id = 0
+    private var tag = ""
+    private lateinit var directory: File
+    private lateinit var csv: File
+    private lateinit var zip: File
+    var canUpload by mutableStateOf(false)
+    private var failure = ""
+
+    private fun record(message: String) { log += "$message\n" }
+    fun fail(message: String) {
+        failure = message
+        status = message
+        record(message)
+    }
+
+    fun start(files: Boolean) {
+        if (busy) return
+        log = ""
+        failure = ""
+        tag = "e2e5_android_" + (if (files) "file_" else "") + timestamp()
+        directory = File(activity.filesDir, tag)
+        csv = File(activity.filesDir, "$tag.csv")
+        zip = File(activity.filesDir, "$tag.zip")
+        canUpload = false
+        try {
+            check(directory.mkdir()) { "结果目录创建失败 $directory" }
+            csv.writeText(HEADER + "\n")
+        } catch (e: Exception) {
+            fail(e.toString())
+            return
+        }
+        core.reset()
+        id = 0
+        pending = null
+        sessionStart = 0.0
+        lastReport = 0.0
+        wallClockByAudioSample.clear()
+        rows.clear()
+        transcript = ""
+        translation = ""
+        activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        running = true
+        status = "加载 $DEFAULT_ENGINE 模型"
+        model = scope.async(Dispatchers.IO) { runCatching { engine.load() } }
+        input = scope.launch {
+            try {
+                if (files) feedRecordedFiles() else capture(mode, ::record, ::accept)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                fail(e.toString())
+            } finally {
+                if (running) stop()
+            }
+        }
+        val loading = model
+        scope.launch {
+            val result = loading.await()
+            if (model !== loading || !running) return@launch
+            val error = result.exceptionOrNull()
+            if (error != null) {
+                fail("模型加载失败 $error")
+                stop()
+            } else status = if (files) "录音文件测试中" else "收音中（$mode，静音${silence}ms）"
+        }
+    }
+
+    private suspend fun feedRecordedFiles() {
+        record("file_test_start")
+        val noise = Noise()
+        fun background(count: Int) = noise.generate(count, scale = 1.7320508)
+        suspend fun feed(samples: FloatArray) {
+            for (offset in samples.indices step 1600) {
+                delay(100)
+                accept(samples.copyOfRange(offset, minOf(offset + 1600, samples.size)), now())
+            }
+        }
+        feed(background(24000))
+        for (name in listOf("zh_01", "en_01", "zh_02", "en_02", "zh_03", "en_03")) {
+            val samples = try {
+                withContext(Dispatchers.IO) { activity.readRecording("1m/$name.wav") }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                fail("file_test_read_error $name $e")
+                continue
+            }
+            record("file_test_feed $name.wav ${(samples.size / 16000.0).seconds()}s")
+            feed(background(32000) + samples + background(32000))
+            // accept runs synchronously on Main, so the last block has already been consumed.
+            pending?.join()
+            delay(500)
+        }
+        record("file_test_complete")
+    }
+
+    private fun accept(samples: FloatArray, wall: Double) {
+        if (!running) return
+        if (sessionStart == 0.0) {
+            sessionStart = wall
+            lastReport = wall
+        }
+        val inputCount = core.elapsedSamples + samples.size
+        val segments = core.ingest(samples, silence)
+        wallClockByAudioSample[core.elapsedSamples] = wall - sessionStart
+        if (wall - lastReport >= 10) {
+            lastReport = wall
+            record("audio_clock input=${(inputCount / 16000.0).seconds()}s output=${(core.elapsedSamples / 16000.0).seconds()}s wall=${(wall - sessionStart).seconds()}s")
+        }
+        segments.forEach(::enqueue)
+    }
+
+    private fun enqueue(segment: Segment) {
+        val number = ++id
+        val predecessor = pending
+        val wall = wallClockByAudioSample.ceilingEntry(kotlin.math.round(segment.endTime * 16000).toLong())?.value
+        pending = scope.launch {
+            val wav = File(directory, "$number.wav")
+            var error = if (segment.tooShort) "too_short" else ""
+            if (!segment.tooShort) {
+                try {
+                    withContext(Dispatchers.IO) { writeWav(wav, segment.samples) }
+                } catch (e: Exception) {
+                    ensureActive()
+                    error = "wav_write: $e"
+                }
+            }
+            val queued = now()
+            predecessor?.join()
+            try {
+                process(number, wav, segment, queued, wall, error)
+            } catch (e: Exception) {
+                ensureActive()
+                fail(e.toString())
+            }
+        }
+    }
+
+    private suspend fun process(number: Int, wav: File, segment: Segment, queued: Double, wall: Double?, initial: String) {
+        val fields = Array(20) { "" }
+        fields[0] = number.toString()
+        fields[1] = if (segment.tooShort) "" else wav.name
+        fields[2] = mode
+        fields[3] = silence.toString()
+        fields[7] = (segment.samples.size / 16000.0).seconds()
+        fields[17] = initial
+        if (initial.isEmpty()) {
+            fields[8] = (now() - queued).seconds()
+            fields[18] = wall?.seconds().orEmpty()
+            fields[19] = segment.endTime.seconds()
+            try {
+                model.await().getOrThrow()
+                val began = now()
+                fields[5] = withContext(Dispatchers.IO) { engine.recognize(segment.samples, 16000) }
+                fields[9] = (now() - began).seconds()
+                fields[16] = pss().seconds()
+                if (fields[5].isBlank()) fields[17] = "empty_asr"
+                else translateAndSpeak(fields, sessionStart + segment.endTime)
+            } catch (e: Throwable) {
+                currentCoroutineContext().ensureActive()
+                fields[17] = "asr_error: $e"
+            }
+        }
+        if (fields[17].isNotEmpty()) fail(fields[17])
+        csv.appendText(csvLine(*fields))
+        rows.add(0, "#$number · ${fields[4]} · seg_audio_s ${fields[7]} · e2e_voice_s ${fields[15]}\n原文：${fields[5]}\n译文：${fields[6]}\n${fields[17]}")
+        if (rows.size > 20) rows.removeAt(20)
+    }
+
+    private suspend fun translateAndSpeak(fields: Array<String>, end: Double) {
+        transcript = fields[5]
+        translation = ""
+        val chinese = transcript.count { it in '一'..'\u9fff' } * 10 >= transcript.count { !it.isWhitespace() } * 3
+        fields[4] = if (chinese) "zh" else "en"
+        val result = try {
+            withContext(Dispatchers.IO) {
+                translate(relay, fields[5], if (chinese) "英文" else "中文") { value ->
+                    activity.runOnUiThread { translation = value }
+                }
+            }
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            fields[17] = "translation_error: $e"
+            return
+        }
+        translation = result.text
+        fields[6] = result.text
+        fields[10] = result.first.seconds()
+        fields[11] = result.full.seconds()
+        val elapsed = now() - end
+        fields[13] = elapsed.coerceAtLeast(0.0).seconds()
+        fields[14] = (elapsed - result.full + result.first).coerceAtLeast(0.0).seconds()
+        if (result.text.isBlank()) fields[17] = "empty_translation"
+        else if (readAloud) {
+            core.pause()
+            try {
+                val voice = speech.say(result.text, if (chinese) Locale.US else Locale.SIMPLIFIED_CHINESE)
+                fields[17] = voice.error
+                voice.start?.let {
+                    fields[12] = (it - voice.call).seconds()
+                    fields[15] = (it - end).seconds()
+                }
+            } finally {
+                delay(200)
+                core.resume()
+            }
+        }
+    }
+
+    fun stop() {
+        if (!running) return
+        processing = true
+        running = false
+        activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        status = "停止收音，处理队列…"
+        scope.launch {
+            try {
+                input?.cancelAndJoin()
+                core.finishPending().forEach(::enqueue)
+                pending?.join()
+                model.await()
+                withContext(Dispatchers.IO) {
+                    engine.unload()
+                    zipWavs(directory, zip)
+                }
+                canUpload = true
+                status = failure.ifEmpty { "已停止，可上传 CSV 和 WAV ZIP" }
+            } catch (e: Exception) {
+                fail(e.toString())
+            } finally {
+                processing = false
+            }
+        }
+    }
+
+    fun speechTest() {
+        if (busy) return
+        speechTesting = true
+        status = "朗读测试中"
+        failure = ""
+        scope.launch {
+            try {
+                for ((text, locale) in listOf("你好，这是朗读测试。" to Locale.SIMPLIFIED_CHINESE,
+                    "Hello, this is a speech test." to Locale.US)) {
+                    val result = speech.say(text, locale)
+                    if (result.error.isNotEmpty()) fail(result.error)
+                }
+                status = failure.ifEmpty { "朗读测试完成" }
+            } finally {
+                speechTesting = false
+            }
+        }
+    }
+
+    fun uploadResults() {
+        if (busy || !canUpload) return
+        processing = true
+        scope.launch {
+            try {
+                for (file in listOf(csv, zip)) {
+                    status = "上传 ${file.name}"
+                    withContext(Dispatchers.IO) { upload(tag, file.name, file.readBytes()) }
+                }
+                status = "上传完成 $tag"
+            } catch (e: Exception) {
+                fail(e.toString())
+            } finally {
+                processing = false
+            }
+        }
+    }
+
+    fun close() {
+        speech.close()
+        scope.coroutineContext.job.invokeOnCompletion { engine.unload() }
+    }
+}

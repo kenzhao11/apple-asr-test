@@ -29,3 +29,28 @@ fun upload(tag: String, filename: String, bytes: ByteArray) {
     post("http://192.168.0.4:8765/", "multipart/form-data; boundary=$boundary",
         prefix.toByteArray() + bytes + "\r\n--$boundary--\r\n".toByteArray()) { it.readBytes() }
 }
+
+data class Translation(val text: String, val first: Double, val full: Double)
+
+fun translate(url: String, original: String, target: String, update: (String) -> Unit): Translation {
+    val body = org.json.JSONObject().put("text", original).put("target", target).toString().toByteArray()
+    val decoder = UTF8StreamDecoder()
+    var first: Double? = null
+    val begin = now()
+    post(url, "application/json; charset=utf-8", body) { input ->
+        val bytes = ByteArray(2048)
+        var visible = ""
+        while (true) {
+            val count = input.read(bytes)
+            if (count < 0) break
+            if (first == null) first = now() - begin
+            val decoded = decoder.append(bytes.copyOf(count))
+            if (decoded != visible) {
+                visible = decoded
+                update(visible)
+            }
+        }
+    }
+    val value = checkNotNull(decoder.finish()) { "incomplete UTF-8" }
+    return Translation(value, first ?: 0.0, now() - begin)
+}

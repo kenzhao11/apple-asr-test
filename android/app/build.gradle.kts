@@ -23,7 +23,11 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     sourceSets["test"].resources.srcDir("../../tests/fixtures")
-    testOptions { unitTests.all { it.maxHeapSize = "768m"; it.testLogging.showStandardStreams = true } }
+    testOptions { unitTests.all {
+        it.maxHeapSize = "768m"
+        it.systemProperty("file.encoding", "UTF-8")
+        it.testLogging.showStandardStreams = true
+    } }
     buildFeatures { compose = true }
     packaging { jniLibs.useLegacyPackaging = true }
 }

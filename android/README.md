@@ -20,3 +20,9 @@ OfflineRecognizer.kt、OfflineStream.kt、WaveReader.kt、FeatureConfig.kt、Hom
 ## 构建
 
 使用 JDK 17、Android SDK 35 和 Gradle 8.11.1，执行 testDebugUnitTest assembleDebug。把模型放到设备 models 目录，不把模型或本地 SDK 配置加入 Git。
+
+## 断句回归
+
+应用按 31db372 的 p95 和连续 3 帧判定。Swift run 52903699314 的中文、英文、暂停结束时间依次为 14.020、11.580、10.000 秒。JUnit fixtures 和 pauseExcludesSpeech 检查实际应用断句器。
+
+12 月 30 日 run 52684278826 对应 6a8fb62，使用底噪 +6 dB 和静音起点。december30Baseline 只在测试中回放旧判定，三个结束时间为 14.040、11.580、10.020 秒。

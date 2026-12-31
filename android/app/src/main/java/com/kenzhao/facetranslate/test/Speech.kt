@@ -1,0 +1,69 @@
+package com.kenzhao.facetranslate.test
+
+import android.content.Context
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import java.util.Locale
+import kotlinx.coroutines.*
+
+data class Spoken(val call: Double, val start: Double?, val error: String)
+
+class Speech(context: Context, private val log: (String) -> Unit) {
+    private val ready = CompletableDeferred<Int>()
+    private val tts = TextToSpeech(context.applicationContext) { status -> ready.complete(status) }
+    private var sequence = 0L
+    @Volatile private var active: String? = null
+
+    suspend fun say(text: String, locale: Locale): Spoken {
+        val id = (++sequence).toString()
+        val started = CompletableDeferred<Double?>()
+        val finished = CompletableDeferred<Pair<Double, String>>()
+        var call = now()
+        var start: Double? = null
+        try {
+            check(withTimeout(3000) { ready.await() } == TextToSpeech.SUCCESS) { "tts_init_failed" }
+            if (tts.setLanguage(locale) < 0) return Spoken(call, null, "voice_nil")
+            active = id
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String) {
+                    if (active == utteranceId && utteranceId == id) started.complete(now())
+                }
+                private fun finish(utteranceId: String, error: String) {
+                    if (active != id || id != utteranceId) return
+                    finished.complete(now() to error)
+                    started.complete(null)
+                }
+                override fun onDone(utteranceId: String) = finish(utteranceId, "")
+                override fun onError(utteranceId: String) = finish(utteranceId, "tts_play_exception")
+                override fun onError(utteranceId: String, errorCode: Int) = finish(utteranceId, "tts_play_exception: $errorCode")
+                override fun onStop(utteranceId: String, interrupted: Boolean) = finish(utteranceId, "tts_cancelled")
+            })
+            call = now()
+            return withTimeout(30000) {
+                check(tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS) { "speak failed" }
+                start = withTimeout(3000) { started.await() }
+                start?.let { log("tts $id $locale onStart=${it.seconds()}s") }
+                val (time, error) = finished.await()
+                val event = error.ifEmpty { "onDone" }
+                log("tts $id $locale $event=${time.seconds()}s")
+                Spoken(call, start, if (start == null && error.isEmpty()) "tts_no_audio" else error)
+            }
+        } catch (e: TimeoutCancellationException) {
+            active = null
+            tts.stop()
+            return Spoken(call, start, "tts_timeout")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return Spoken(call, start, "tts_play_exception: $e")
+        } finally {
+            active = null
+        }
+    }
+
+    fun close() {
+        active = null
+        tts.stop()
+        tts.shutdown()
+    }
+}
