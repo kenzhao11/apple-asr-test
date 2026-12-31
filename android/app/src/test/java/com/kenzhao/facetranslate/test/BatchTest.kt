@@ -25,7 +25,9 @@ class BatchTest {
         assertTrue(lines[1].startsWith("__load__,NANO,"))
         assertTrue(lines[2].startsWith("1m/en_01.wav,NANO,"))
         assertTrue(lines[2].endsWith(",repeat_loop"))
+        assertTrue(lines[3].contains("打开世界".repeat(4)))
         assertTrue(lines[3].endsWith(","))
+        assertTrue(lines[61].startsWith("2m/zh_15.wav,NANO,"))
         assertTrue(lines.last().startsWith("2m/zh_15.wav,NANO,\"hi, \"\"there\"\"\""))
         assertEquals(60, calls)
     }
