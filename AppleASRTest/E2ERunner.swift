@@ -472,9 +472,16 @@ final class E2ERunner: NSObject, ObservableObject, @preconcurrency AVSpeechSynth
         return true
     }
 
+    private func removeTapIfInstalled() {
+        guard tapInstalled else { return }
+        audio.inputNode.removeTap(onBus: 0)
+        tapInstalled = false
+    }
+
     private func makeEngine() {
         if let audioConfigurationObserver { NotificationCenter.default.removeObserver(audioConfigurationObserver) }
         audio = AVAudioEngine()
+        tapInstalled = false
         playerNode = AVAudioPlayerNode()
         audio.attach(playerNode)
         audio.connect(playerNode, to: audio.mainMixerNode, format: Self.speechTargetFormat)
