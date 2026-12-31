@@ -18,4 +18,11 @@ Resources/nano-model/
 Native/FunASR.xcframework/
 native-build*/
 vendor/
+android/**/build/
+android/.gradle/
+*.onnx
+*.apk
+local.properties
+scripts/__pycache__/
+android/app/src/main/jniLibs/**/*.so
 
