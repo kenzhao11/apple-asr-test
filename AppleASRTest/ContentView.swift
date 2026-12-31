@@ -11,17 +11,18 @@ struct ContentView: View {
     }
     private var e2eView: some View {
         ScrollView { VStack(spacing: 12) {
-            Text("面对面中英互译 · 0.5.3 实时样机").font(.headline)
+            Text("面对面中英互译 · 0.5.4 实时样机").font(.headline)
             Text("实时麦克风 → 断句 → Fun-ASR-Nano → 翻译 → 朗读").font(.footnote).foregroundStyle(.secondary)
             HStack { Picker("麦克风模式", selection: $e2e.micMode) { Text("measurement").tag("measurement"); Text("default").tag("default"); Text("voiceChat").tag("voiceChat") }; Picker("静音", selection: $e2e.silenceMs) { Text("600ms").tag(600); Text("800ms").tag(800); Text("1000ms").tag(1000) } }
             TextField("中转地址", text: $e2e.relayURL).textFieldStyle(.roundedBorder).keyboardType(.URL)
             Toggle("朗读译文", isOn: $e2e.ttsEnabled)
-            Button("朗读测试") { e2e.speechTest() }.disabled(e2e.running || e2e.speechTesting).buttonStyle(.bordered)
-            Button(e2e.running ? "停止并处理队列" : "开始") { e2e.running ? e2e.stop() : e2e.start() }.disabled(e2e.speechTesting).buttonStyle(.borderedProminent)
+            Button("朗读测试") { e2e.speechTest() }.disabled(e2e.running || e2e.processing || e2e.speechTesting).buttonStyle(.bordered)
+            Button("用录音文件测试") { e2e.start(.files) }.disabled(e2e.running || e2e.processing || e2e.speechTesting).buttonStyle(.bordered)
+            Button(e2e.running ? "停止并处理队列" : "开始") { e2e.running ? e2e.stop() : e2e.start(.microphone) }.disabled(e2e.processing || e2e.speechTesting).buttonStyle(.borderedProminent)
             Text(e2e.status).font(.footnote).foregroundStyle(.secondary)
             GroupBox("原文") { Text(e2e.transcript).frame(maxWidth: .infinity, alignment: .leading) }
             GroupBox("译文") { Text(e2e.translation).font(.title3).frame(maxWidth: .infinity, alignment: .leading) }
-            Button("上传 CSV + WAV ZIP") { Task { await e2e.upload() } }.disabled(e2e.running || e2e.speechTesting).buttonStyle(.bordered)
+            Button("上传 CSV + WAV ZIP") { Task { await e2e.upload() } }.disabled(e2e.running || e2e.processing || e2e.speechTesting).buttonStyle(.bordered)
             GroupBox("最近分段（最多 20）") {
                 if e2e.rows.isEmpty { Text("暂无分段").foregroundStyle(.secondary) }
                 ForEach(e2e.rows) { row in
