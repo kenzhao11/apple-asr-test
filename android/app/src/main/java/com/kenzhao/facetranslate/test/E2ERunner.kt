@@ -6,7 +6,7 @@ import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.*
 
-private const val HEADER = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error,wall_end_s,audio_clock_s"
+private const val HEADER = E2E_HEADER
 
 class E2ERunner(private val activity: MainActivity, private val scope: CoroutineScope) {
     var mode by mutableStateOf("measurement")
@@ -169,13 +169,17 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
     }
 
     private suspend fun process(number: Int, wav: File, segment: Segment, queued: Double, wall: Double?, initial: String) {
-        val fields = Array(20) { "" }
+        val fields = Array(23) { "" }
         fields[0] = number.toString()
         fields[1] = if (segment.tooShort) "" else wav.name
         fields[2] = mode
         fields[3] = silence.toString()
         fields[7] = (segment.samples.size / 16000.0).seconds()
         fields[17] = initial
+        val features = segmentFeatures(segment.samples)
+        fields[20] = diagnosticNumber(features.peak)
+        fields[21] = diagnosticNumber(features.p95Db)
+        fields[22] = diagnosticNumber(segment.noiseFloorDb)
         if (initial.isEmpty()) {
             fields[8] = (now() - queued).seconds()
             fields[18] = wall?.seconds().orEmpty()
@@ -186,14 +190,21 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                 fields[5] = withContext(Dispatchers.IO) { engine.recognize(segment.samples, 16000) }
                 fields[9] = (now() - began).seconds()
                 fields[16] = pss().seconds()
-                if (fields[5].isBlank()) fields[17] = "empty_asr"
-                else translateAndSpeak(fields, sessionStart + segment.endTime)
+                when {
+                    fields[5].isBlank() -> fields[17] = "empty_asr"
+                    isSilenceText(fields[5]) -> fields[17] = "silence_token"
+                    else -> {
+                        val (end, fallback) = e2eEnd(sessionStart, wall, segment.endTime)
+                        translateAndSpeak(fields, end)
+                        if (fallback) fields[17] = appendError(fields[17], "e2e_clock_fallback")
+                    }
+                }
             } catch (e: Throwable) {
                 currentCoroutineContext().ensureActive()
                 fields[17] = "asr_error: $e"
             }
         }
-        if (fields[17].isNotEmpty()) fail(fields[17])
+        if (fields[17].isNotEmpty() && fields[17] != "empty_asr" && fields[17] != "silence_token" && !fields[17].split(';').contains("e2e_clock_fallback")) fail(fields[17])
         csv.appendText(csvLine(*fields))
         rows.add(0, "#$number · ${fields[4]} · seg_audio_s ${fields[7]} · e2e_voice_s ${fields[15]}\n原文：${fields[5]}\n译文：${fields[6]}\n${fields[17]}")
         if (rows.size > 20) rows.removeAt(20)
