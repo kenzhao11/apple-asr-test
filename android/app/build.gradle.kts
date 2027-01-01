@@ -22,7 +22,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    sourceSets["test"].resources.srcDir("../../tests/fixtures")
+    sourceSets["test"].resources.srcDir("../../../tests/fixtures")
     testOptions { unitTests.all {
         it.maxHeapSize = "768m"
         it.systemProperty("file.encoding", "UTF-8")

@@ -19,4 +19,5 @@ android/.gradle/
 *.apk
 local.properties
 android/app/src/main/jniLibs/**/*.so
+scripts/__pycache__/
 
