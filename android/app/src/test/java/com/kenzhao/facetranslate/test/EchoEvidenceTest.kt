@@ -4,6 +4,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import java.util.Locale
 
 class EchoEvidenceTest {
@@ -111,32 +113,87 @@ class EchoEvidenceTest {
         assertEquals(130_000L, ttsTimeoutMs("a".repeat(300)))
     }
 
-    @Test fun fifoQueueReadsEveryRequestInOrder() = runBlocking {
+    @Test fun fifoQueueReadsEveryRequestInOrder() = runBlocking { withTimeout(5_000) {
         val played = mutableListOf<String>()
         val rates = mutableListOf<Float>()
         val firstStarted = CompletableDeferred<Unit>()
         val releaseFirst = CompletableDeferred<Unit>()
-        val queue = TtsQueue(this) { request, rate ->
+        val interval = TtsInterval()
+        val routeLog = mutableListOf<String>()
+        val output = StringBuilder()
+        val writer = EvidenceCsvWriter(output::append) { error(it) }
+        val queue = TtsQueue(this, { error(it) }) { request, rate, onStarted ->
+            onStarted(1.1)
             if (request.text == "utterance-0") {
                 firstStarted.complete(Unit)
                 releaseFirst.await()
             }
+            assertTrue(routeLog.isEmpty())
             played += request.text
             rates += rate
             Spoken(1.0, 1.1, 1.2, "")
         }
-        queue.enqueue(TtsRequest("utterance-0", Locale.US)) { _, _, _ -> }
+        queue.enqueue(TtsRequest("utterance-0", Locale.US), { interval.start = it }) { spoken, _, _ ->
+            interval.end = spoken.end
+            writer.write(csvLine("utterance-0"))
+        }
         firstStarted.await()
-        repeat(4) { index -> queue.enqueue(TtsRequest("utterance-" + (index + 1), Locale.US)) { _, _, _ -> } }
+        repeat(4) { index ->
+            queue.enqueue(TtsRequest("utterance-" + (index + 1), Locale.US), {}) { _, _, _ -> }
+        }
+        val overlap = ttsOverlapSeconds(1.0, 1.2, listOf(interval), 1.3)
+        assertEquals(0.1, overlap!!, 1e-9)
+        writer.write(csvLine("silence_token", diagnosticNumber(overlap)))
+        assertEquals(csvLine("silence_token", "0.100"), output.toString())
+        val stopping = launch { queue.drain { routeLog += "restored" } }
         releaseFirst.complete(Unit)
-        queue.drain()
+        stopping.join()
         assertEquals((0..4).map { "utterance-$it" }, played)
         assertEquals(5, played.size)
         assertEquals(listOf(1.0f, 1.2f, 1.2f, 1.2f, 1.0f), rates)
+        assertEquals(listOf("restored"), routeLog)
+        assertEquals(csvLine("silence_token", "0.100") + csvLine("utterance-0"), output.toString())
+    } }
+
+    @Test fun csvWritesExactlyOneLineAndReportsWriteFailure() {
+        val output = StringBuilder()
+        val errors = mutableListOf<String>()
+        EvidenceCsvWriter(output::append, errors::add).write(csvLine("data"))
+        EvidenceCsvWriter({ error("disk full") }, errors::add).write(csvLine("row"))
+        assertEquals(csvLine("data"), output.toString())
+        assertEquals(1, errors.size)
+        assertTrue(errors.single().contains("disk full"))
     }
+
+    @Test fun failedPlaybackLeavesRateBlankAndContinuesWriting() = runBlocking { withTimeout(5_000) {
+        val rows = mutableListOf<Array<String>>()
+        val queue = TtsQueue(this, { error(it) }) { request, _, onStarted ->
+            if (request.text == "failed") error("engine down")
+            onStarted(2.0)
+            Spoken(1.9, 2.0, 3.0, "")
+        }
+        for (text in listOf("failed", "next")) {
+            queue.enqueue(TtsRequest(text, Locale.US), {}) { spoken, rate, backlog ->
+                rows.add(Array(29) { "" }.also { applyQueuedVoice(it, spoken, 1.5, rate, backlog) })
+            }
+        }
+        queue.drain()
+        assertEquals(2, rows.size)
+        val (failed, played) = rows
+        assertTrue(failed[17].contains("engine down"))
+        assertEquals("", failed[12])
+        assertEquals("", failed[15])
+        assertEquals("", failed[27])
+        assertEquals("1", failed[28])
+        assertEquals("0.100", played[12])
+        assertEquals("0.500", played[15])
+        assertEquals("1.0", played[27])
+        assertEquals("0", played[28])
+    } }
 
     @Test fun realtimeHeaderAppendsRateAndBacklogAfterExistingFields() {
         assertEquals("tts_rate,tts_backlog", REALTIME_CSV_HEADER.split(',').takeLast(2).joinToString(","))
         assertEquals(29, REALTIME_CSV_HEADER.split(',').size)
+        assertEquals("$CSV_HEADER,tts_rate,tts_backlog", REALTIME_CSV_HEADER)
     }
 }

@@ -6,8 +6,6 @@ import androidx.compose.runtime.*
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
-import java.util.concurrent.ConcurrentHashMap
 
 private const val HEADER = CSV_HEADER
 
@@ -43,15 +41,13 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
     private lateinit var zip: File
     var canUpload by mutableStateOf(false)
     private var failure = ""
-    private val ttsIntervals = mutableListOf<Pair<Double, Double>>()
+    private val ttsIntervals = mutableListOf<TtsInterval>()
     private var rawWriter: Pcm16WavWriter? = null
     private var originalAudioMode = AudioManager.MODE_NORMAL
     private var originalSpeakerOn = false
     private var routedThisSession = false
     private var speaking: TtsQueue? = null
-    private val spokenResults = ConcurrentHashMap<Int, CompletableDeferred<Spoken>>()
-    private var csvRows: Channel<CompletableDeferred<Deferred<Array<String>>>>? = null
-    private var csvWriter: Job? = null
+    private lateinit var evidenceCsvWriter: EvidenceCsvWriter
 
     private fun record(message: String) { log += "$message\n" }
     fun fail(message: String) {
@@ -72,6 +68,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         try {
             check(directory.mkdir()) { "结果目录创建失败 $directory" }
             csv.writeText((if (keepListening) REALTIME_CSV_HEADER else HEADER) + "\n")
+            evidenceCsvWriter = EvidenceCsvWriter({ csv.appendText(it) }, ::fail)
         } catch (e: Exception) {
             fail(e.toString())
             return
@@ -83,16 +80,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         lastReport = 0.0
         wallClockByAudioSample.clear()
         rows.clear()
-        spokenResults.clear()
-        speaking = if (keepListening) TtsQueue(scope, ::speakQueued) else null
-        csvRows = Channel(Channel.UNLIMITED)
-        csvWriter = scope.launch {
-            for (row in checkNotNull(csvRows)) {
-                val fields = row.await().await()
-                csv.appendText(csvLine(*fields) + "\n")
-                displayRow(fields)
-            }
-        }
+        speaking = if (keepListening) TtsQueue(scope, ::fail, ::speakQueued) else null
         ttsIntervals.clear()
         speech.setRoute(ttsRoute)
         transcript = ""
@@ -130,7 +118,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             } finally {
                 try { rawWriter?.close() } catch (e: Exception) { record("session_raw.wav close failed: $e") }
                 rawWriter = null
-                restoreRoute()
+                if (!keepListening) restoreRoute()
                 if (running) stop()
             }
         }
@@ -195,8 +183,6 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         val predecessor = pending
         val wall = wallClockByAudioSample.ceilingEntry(kotlin.math.round(segment.endTime * 16000).toLong())?.value
         val startWall = wallClockByAudioSample.ceilingEntry(kotlin.math.round(segment.startTime * 16000).toLong())?.value
-        val output = CompletableDeferred<Deferred<Array<String>>>()
-        checkNotNull(csvRows).trySend(output).getOrThrow()
         pending = scope.launch {
             val wav = File(directory, "$number.wav")
             var error = if (segment.tooShort) "too_short" else ""
@@ -211,15 +197,19 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             val queued = now()
             predecessor?.join()
             try {
-                process(number, wav, segment, queued, wall, startWall, error, output)
+                process(number, wav, segment, queued, wall, startWall, error)
             } catch (e: Exception) {
                 ensureActive()
                 fail(e.toString())
+                if (keepListening) writeCsvRow(Array(29) { "" }.also {
+                    it[0] = number.toString()
+                    it[17] = "segment_error: $e"
+                })
             }
         }
     }
 
-    private suspend fun process(number: Int, wav: File, segment: Segment, queued: Double, wall: Double?, startWall: Double?, initial: String, output: CompletableDeferred<Deferred<Array<String>>>) {
+    private suspend fun process(number: Int, wav: File, segment: Segment, queued: Double, wall: Double?, startWall: Double?, initial: String) {
         val fields = Array(if (keepListening) 29 else 27) { "" }
         fields[0] = number.toString()
         fields[1] = if (segment.tooShort) "" else wav.name
@@ -232,9 +222,11 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         fields[21] = diagnosticNumber(features.p95Db)
         fields[22] = diagnosticNumber(segment.noiseFloorDb)
         fields[23] = startWall?.seconds().orEmpty()
-        fields[24] = overlapSeconds(startWall, wall, ttsIntervals)?.let(::diagnosticNumber).orEmpty()
+        fields[24] = overlapForSegment(startWall, wall)
         fields[25] = ttsRoute
         fields[26] = if (keepListening) "1" else "0"
+        val (end, fallback) = e2eEnd(sessionStart, wall, segment.endTime)
+        var request: TtsRequest? = null
         if (initial.isEmpty()) {
             fields[8] = (now() - queued).seconds()
             fields[18] = wall?.seconds().orEmpty()
@@ -249,8 +241,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                     fields[5].isBlank() -> fields[17] = "empty_asr"
                     isSilenceText(fields[5]) -> fields[17] = "silence_token"
                     else -> {
-                        val (end, fallback) = e2eEnd(sessionStart, wall, segment.endTime)
-                        translateAndSpeak(number, fields, end)
+                        request = translateAndSpeak(fields, end)
                         if (fallback) fields[17] = appendError(fields[17], "e2e_clock_fallback")
                     }
                 }
@@ -260,23 +251,28 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             }
         }
         if (fields[17].isNotEmpty() && fields[17] != "empty_asr" && fields[17] != "silence_token" && !fields[17].split(';').contains("e2e_clock_fallback")) fail(fields[17])
-        val completion = spokenResults.remove(number)
-        val row = if (completion == null) CompletableDeferred(fields) else scope.async {
-            val spoken = completion.await()
-            fields[12] = spoken.start?.minus(spoken.call)?.seconds().orEmpty()
-            fields[15] = spoken.start?.minus(e2eEnd(sessionStart, wall, segment.endTime).first)?.seconds().orEmpty()
-            fields[24] = overlapSeconds(fields[23].toDoubleOrNull(), fields[18].toDoubleOrNull(),
-                synchronized(ttsIntervals) { ttsIntervals.toList() })?.let(::diagnosticNumber).orEmpty()
-            if (spoken.error.isNotEmpty()) {
-                fields[17] = appendError(fields[17], spoken.error)
-                activity.runOnUiThread { fail(spoken.error) }
-            }
-            fields
+        val voice = request
+        if (voice == null) {
+            if (keepListening) fields[24] = overlapForSegment(startWall, wall)
+            writeCsvRow(fields)
+            return
         }
-        output.complete(row)
+        val interval = TtsInterval()
+        checkNotNull(speaking).enqueue(voice, onStarted = { start ->
+            interval.start = start - sessionStart
+            ttsIntervals.add(interval)
+        }) { spoken, rate, backlog ->
+            interval.end = (spoken.end ?: now()) - sessionStart
+            applyQueuedVoice(fields, spoken, end, rate, backlog)
+            fields[24] = overlapForSegment(startWall, wall)
+            if (spoken.error.isNotEmpty()) {
+                fail(spoken.error)
+            }
+            writeCsvRow(fields)
+        }
     }
 
-    private suspend fun translateAndSpeak(number: Int, fields: Array<String>, end: Double) {
+    private suspend fun translateAndSpeak(fields: Array<String>, end: Double): TtsRequest? {
         transcript = fields[5]
         translation = ""
         val chinese = transcript.count { it in '一'..'\u9fff' } * 10 >= transcript.count { !it.isWhitespace() } * 3
@@ -290,7 +286,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             fields[17] = "translation_error: $e"
-            return
+            return null
         }
         translation = result.text
         fields[6] = result.text
@@ -301,45 +297,39 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         fields[14] = (elapsed - result.full + result.first).coerceAtLeast(0.0).seconds()
         if (result.text.isBlank()) fields[17] = "empty_translation"
         else if (readAloud) {
-            val pauseForTts = shouldPauseForTts(keepListening)
-            if (!pauseForTts) {
-                val completion = CompletableDeferred<Spoken>()
-                spokenResults[number] = completion
-                val queue = checkNotNull(speaking)
-                queue.enqueue(TtsRequest(result.text, if (chinese) Locale.US else Locale.SIMPLIFIED_CHINESE)) { spoken, rate, backlog ->
-                    fields[27] = rate.toString()
-                    fields[28] = backlog.toString()
-                    spoken.start?.let { start ->
-                        synchronized(ttsIntervals) { ttsIntervals += (start - sessionStart) to ((spoken.end ?: now()) - sessionStart) }
-                    }
-                    completion.complete(spoken)
-                }
-                return
-            }
-            if (pauseForTts) core.pause()
+            val voiceRequest = TtsRequest(result.text, if (chinese) Locale.US else Locale.SIMPLIFIED_CHINESE)
+            if (!shouldPauseForTts(keepListening)) return voiceRequest
+            core.pause()
             try {
-                val voice = speech.say(result.text, if (chinese) Locale.US else Locale.SIMPLIFIED_CHINESE)
+                val voice = speech.say(voiceRequest.text, voiceRequest.locale)
                 fields[17] = voice.error
                 voice.start?.let {
                     fields[12] = (it - voice.call).seconds()
                     fields[15] = (it - end).seconds()
-                    synchronized(ttsIntervals) { ttsIntervals += (it - sessionStart) to ((voice.end ?: now()) - sessionStart) }
+                    ttsIntervals.add(TtsInterval(it - sessionStart, (voice.end ?: now()) - sessionStart))
                 }
             } finally {
-                if (pauseForTts) {
-                    delay(200)
-                    core.resume()
-                }
+                delay(200)
+                core.resume()
             }
         }
+        return null
     }
 
-    private suspend fun speakQueued(request: TtsRequest, rate: Float): Spoken =
-        speech.say(request.text, request.locale, rate)
+    private suspend fun speakQueued(request: TtsRequest, rate: Float, onStarted: (Double) -> Unit): Spoken =
+        speech.say(request.text, request.locale, rate, onStarted)
 
     private fun displayRow(fields: Array<String>) {
         rows.add(0, "#${fields[0]} · ${fields[4]} · seg_audio_s ${fields[7]} · e2e_voice_s ${fields[15]}\n原文：${fields[5]}\n译文：${fields[6]}\n${fields[17]}")
         if (rows.size > 20) rows.removeAt(20)
+    }
+
+    private fun overlapForSegment(start: Double?, end: Double?): String =
+        ttsOverlapSeconds(start, end, ttsIntervals, now() - sessionStart)?.let(::diagnosticNumber).orEmpty()
+
+    private fun writeCsvRow(fields: Array<String>) {
+        evidenceCsvWriter.write(csvLine(*fields))
+        displayRow(fields)
     }
 
     private fun restoreRoute() {
@@ -358,16 +348,13 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         running = false
         activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         status = "停止收音，处理队列…"
-        restoreRoute()
+        if (!keepListening) restoreRoute()
         scope.launch {
             try {
                 input?.cancelAndJoin()
-                restoreRoute()
                 core.finishPending().forEach(::enqueue)
                 pending?.join()
-                speaking?.drain()
-                csvRows?.close()
-                csvWriter?.join()
+                speaking?.drain(::restoreRoute)
                 model.await()
                 withContext(Dispatchers.IO) {
                     engine.unload()
@@ -378,7 +365,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             } catch (e: Exception) {
                 fail(e.toString())
             } finally {
-                processing = false
+                try { restoreRoute() } finally { processing = false }
             }
         }
     }
@@ -421,6 +408,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
     }
 
     fun close() {
+        restoreRoute()
         speech.close()
         scope.coroutineContext.job.invokeOnCompletion { engine.unload() }
     }

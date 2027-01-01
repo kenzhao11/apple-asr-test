@@ -17,6 +17,29 @@ fun ttsRate(backlog: Int): Float = if (backlog > 0) MAX_TTS_RATE else 1.0f
 
 fun ttsTimeoutMs(text: String): Long = maxOf(30_000L, 10_000L + 400L * text.codePointCount(0, text.length))
 
+internal class EvidenceCsvWriter(private val append: (String) -> Unit, private val onError: (String) -> Unit) {
+    fun write(line: String) {
+        try {
+            append(line)
+        } catch (error: Exception) {
+            onError("csv write failed: $error")
+        }
+    }
+}
+
+internal fun ttsOverlapSeconds(start: Double?, end: Double?, intervals: List<TtsInterval>, elapsed: Double): Double? =
+    overlapSeconds(start, end, intervals.mapNotNull { interval ->
+        interval.start?.let { it to (interval.end ?: elapsed) }
+    })
+
+internal fun applyQueuedVoice(fields: Array<String>, spoken: Spoken, segmentEnd: Double, rate: Float, backlog: Int) {
+    fields[12] = spoken.start?.minus(spoken.call)?.seconds().orEmpty()
+    fields[15] = spoken.start?.minus(segmentEnd)?.seconds().orEmpty()
+    fields[27] = if (spoken.start == null) "" else rate.toString()
+    fields[28] = backlog.toString()
+    if (spoken.error.isNotEmpty()) fields[17] = appendError(fields[17], spoken.error)
+}
+
 fun overlapSeconds(start: Double?, end: Double?, intervals: List<Pair<Double, Double>>): Double? {
     if (start == null || end == null) return null
     if (end <= start) return 0.0
