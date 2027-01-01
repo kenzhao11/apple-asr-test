@@ -23,6 +23,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -100,6 +101,42 @@ class MainActivity : ComponentActivity() {
                             }
                         }) { Text("上传") }
                     }
+                    OutlinedButton(enabled = !busy, onClick = {
+                        busy = true
+                        csv = ""
+                        errors = ""
+                        status = "准备 diag 文件"
+                        var csvName = ""
+                        scope.launch {
+                            try {
+                                val root = checkNotNull(getExternalFilesDir(null)) { "外部应用目录不可用" }
+                                val output = File(root, "diag_" + timestamp() + ".csv")
+                                csvName = output.name
+                                val folder = getExternalFilesDir("diag")
+                                val files = folder?.listFiles { file -> file.isFile && file.extension.equals("wav", true) }
+                                    ?.sortedBy { it.name } ?: emptyList()
+                                if (files.isEmpty()) {
+                                    status = "diag 文件夹没有 WAV 文件"
+                                    return@launch
+                                }
+                                withContext(Dispatchers.IO) {
+                                    runDiagRecognition(files, output,
+                                        { tokens -> SherpaAsrEngine(this@MainActivity, "NANO", tokens) },
+                                        ::readDiagWave) { config, current, total, file ->
+                                        runOnUiThread { status = config + " " + current + "/" + total + " " + file.name }
+                                    }
+                                }
+                                tag = output.name.removeSuffix(".csv")
+                                csv = withContext(Dispatchers.IO) { output.readText(Charsets.UTF_8) }
+                                status = "完成 " + output.name
+                            } catch (error: Throwable) {
+                                status = csvName + " " + error
+                                errors = status
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }) { Text("识别 diag 文件夹") }
                     Text(status)
                     Text(errors)
                     Text(csv, style = MaterialTheme.typography.bodySmall)

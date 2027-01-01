@@ -12,6 +12,7 @@ import java.io.File
 class SherpaAsrEngine(
     private val context: Context,
     private val engine: String,
+    private val maxNewTokens: Int = 128,
 ) : AsrEngine {
     private var recognizer: OfflineRecognizer? = null
 
@@ -38,7 +39,7 @@ class SherpaAsrEngine(
                 llm = required("llm.int8.onnx"),
                 embedding = required("embedding.int8.onnx"),
                 tokenizer = tokenizer.absolutePath,
-                maxNewTokens = 128,
+                maxNewTokens = maxNewTokens,
             )
         } else {
             modelConfig.tokens = required("tokens.txt")

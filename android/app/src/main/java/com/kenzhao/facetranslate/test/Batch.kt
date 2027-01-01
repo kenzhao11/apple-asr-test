@@ -15,7 +15,7 @@ fun csvLine(vararg values: Any): String = values.joinToString(",") {
 } + "\n"
 
 fun Double.seconds() = String.format(Locale.US, "%.3f", this)
-private val loop = Regex("""(.{4,}?)\1{4,}""", RegexOption.DOT_MATCHES_ALL)
+internal val loop = Regex("""(.{4,}?)\1{4,}""", RegexOption.DOT_MATCHES_ALL)
 
 fun batch(engine: AsrEngine, method: String, read: (String) -> FloatArray,
           memory: () -> Double, report: (String) -> Unit): String {
