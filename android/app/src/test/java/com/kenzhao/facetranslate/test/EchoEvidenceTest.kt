@@ -25,6 +25,24 @@ class EchoEvidenceTest {
         assertFalse(shouldPauseForTts(true))
     }
 
+    @Test fun ttsRouteSwitchBackToMediaRestoresMediaAttributes() {
+        val applied = mutableListOf<Pair<Int, Int>>()
+        val routes = TtsRouteController { usage, content -> applied += usage to content }
+
+        routes.setRoute("媒体")
+        routes.setRoute("通话")
+        routes.setRoute("媒体")
+
+        assertEquals(
+            listOf(
+                android.media.AudioAttributes.USAGE_MEDIA to android.media.AudioAttributes.CONTENT_TYPE_SPEECH,
+                android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION to android.media.AudioAttributes.CONTENT_TYPE_SPEECH,
+                android.media.AudioAttributes.USAGE_MEDIA to android.media.AudioAttributes.CONTENT_TYPE_SPEECH,
+            ),
+            applied,
+        )
+    }
+
     @Test fun rawWavWriterProducesMono16KhzPcm16() {
         val file = java.io.File.createTempFile("session_raw", ".wav")
         try {
