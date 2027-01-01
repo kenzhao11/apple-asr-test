@@ -1,18 +1,31 @@
 package com.kenzhao.facetranslate.test
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import kotlinx.coroutines.*
 
-data class Spoken(val call: Double, val start: Double?, val error: String)
+data class Spoken(val call: Double, val start: Double?, val end: Double?, val error: String)
 
 class Speech(context: Context, private val log: (String) -> Unit) {
     private val ready = CompletableDeferred<Int>()
     private val tts = TextToSpeech(context.applicationContext) { status -> ready.complete(status) }
     private var sequence = 0L
     @Volatile private var active: String? = null
+    var route: String = "媒体"
+        private set
+
+    fun setRoute(value: String) {
+        route = value
+        if (value == "通话") {
+            tts.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build())
+        }
+    }
 
     suspend fun say(text: String, locale: Locale): Spoken {
         val id = (++sequence).toString()
@@ -22,7 +35,7 @@ class Speech(context: Context, private val log: (String) -> Unit) {
         var start: Double? = null
         try {
             check(withTimeout(3000) { ready.await() } == TextToSpeech.SUCCESS) { "tts_init_failed" }
-            if (tts.setLanguage(locale) < 0) return Spoken(call, null, "voice_nil")
+            if (tts.setLanguage(locale) < 0) return Spoken(call, null, null, "voice_nil")
             active = id
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String) {
@@ -46,16 +59,16 @@ class Speech(context: Context, private val log: (String) -> Unit) {
                 val (time, error) = finished.await()
                 val event = error.ifEmpty { "onDone" }
                 log("tts $id $locale $event=${time.seconds()}s")
-                Spoken(call, start, if (start == null && error.isEmpty()) "tts_no_audio" else error)
+                Spoken(call, start, time, if (start == null && error.isEmpty()) "tts_no_audio" else error)
             }
         } catch (e: TimeoutCancellationException) {
             active = null
             tts.stop()
-            return Spoken(call, start, "tts_timeout")
+            return Spoken(call, start, null, "tts_timeout")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return Spoken(call, start, "tts_play_exception: $e")
+            return Spoken(call, start, null, "tts_play_exception: $e")
         } finally {
             active = null
         }

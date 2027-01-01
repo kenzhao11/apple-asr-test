@@ -134,6 +134,16 @@ class MainActivity : ComponentActivity() {
                 Checkbox(runner.readAloud, { runner.readAloud = it }, enabled = !runner.busy)
                 Text("朗读译文")
             }
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Checkbox(runner.keepListening, { runner.keepListening = it }, enabled = !runner.busy)
+                Text("朗读时继续收音")
+            }
+            Text("朗读通道")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (route in listOf("媒体", "通话")) {
+                    FilterChip(runner.ttsRoute == route, { runner.ttsRoute = route }, { Text(route) }, enabled = !runner.busy)
+                }
+            }
             OutlinedButton(runner::speechTest, enabled = !runner.busy) { Text("朗读测试") }
             OutlinedButton({ runner.start(true) }, enabled = !runner.busy) { Text("用录音文件测试") }
             Button(onClick = {
