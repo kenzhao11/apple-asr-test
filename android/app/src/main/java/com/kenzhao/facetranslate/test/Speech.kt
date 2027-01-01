@@ -28,6 +28,7 @@ class Speech(context: Context, private val log: (String) -> Unit) {
     private val ready = CompletableDeferred<Int>()
     private val tts = TextToSpeech(context.applicationContext) { status -> ready.complete(status) }
     private var sequence = 0L
+    private var appliedRate = 1.0f
     @Volatile private var active: String? = null
     private val routeController = TtsRouteController { usage, contentType ->
         tts.setAudioAttributes(AudioAttributes.Builder()
@@ -41,7 +42,12 @@ class Speech(context: Context, private val log: (String) -> Unit) {
         routeController.setRoute(value)
     }
 
-    suspend fun say(text: String, locale: Locale): Spoken {
+    suspend fun say(
+        text: String,
+        locale: Locale,
+        queuedRate: Float? = null,
+        onStarted: (Double) -> Unit = {},
+    ): Spoken {
         val id = (++sequence).toString()
         val started = CompletableDeferred<Double?>()
         val finished = CompletableDeferred<Pair<Double, String>>()
@@ -50,6 +56,11 @@ class Speech(context: Context, private val log: (String) -> Unit) {
         try {
             check(withTimeout(3000) { ready.await() } == TextToSpeech.SUCCESS) { "tts_init_failed" }
             if (tts.setLanguage(locale) < 0) return Spoken(call, null, null, "voice_nil")
+            val rate = queuedRate ?: 1.0f
+            if (queuedRate != null || appliedRate != rate) {
+                check(tts.setSpeechRate(rate) == TextToSpeech.SUCCESS) { "tts_set_rate_failed" }
+                appliedRate = rate
+            }
             active = id
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String) {
@@ -66,9 +77,10 @@ class Speech(context: Context, private val log: (String) -> Unit) {
                 override fun onStop(utteranceId: String, interrupted: Boolean) = finish(utteranceId, "tts_cancelled")
             })
             call = now()
-            return withTimeout(30000) {
+            return withTimeout(if (queuedRate == null) 30_000L else ttsTimeoutMs(text)) {
                 check(tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS) { "speak failed" }
                 start = withTimeout(3000) { started.await() }
+                start?.let(onStarted)
                 start?.let { log("tts $id $locale onStart=${it.seconds()}s") }
                 val (time, error) = finished.await()
                 val event = error.ifEmpty { "onDone" }
@@ -78,7 +90,7 @@ class Speech(context: Context, private val log: (String) -> Unit) {
         } catch (e: TimeoutCancellationException) {
             active = null
             tts.stop()
-            return Spoken(call, start, null, "tts_timeout")
+                return Spoken(call, start, null, "tts_timeout")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -10,6 +10,13 @@ const val CSV_HEADER = "$E2E_HEADER,seg_start_wall_s,tts_overlap_s,tts_route,kee
 
 fun shouldPauseForTts(keepListening: Boolean) = !keepListening
 
+const val REALTIME_CSV_HEADER = "$CSV_HEADER,tts_rate,tts_backlog"
+const val MAX_TTS_RATE = 1.2f
+
+fun ttsRate(backlog: Int): Float = if (backlog > 0) MAX_TTS_RATE else 1.0f
+
+fun ttsTimeoutMs(text: String): Long = maxOf(30_000L, 10_000L + 400L * text.codePointCount(0, text.length))
+
 fun overlapSeconds(start: Double?, end: Double?, intervals: List<Pair<Double, Double>>): Double? {
     if (start == null || end == null) return null
     if (end <= start) return 0.0

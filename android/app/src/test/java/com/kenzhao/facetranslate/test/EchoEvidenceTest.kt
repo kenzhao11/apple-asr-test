@@ -2,6 +2,9 @@ package com.kenzhao.facetranslate.test
 
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import java.util.Locale
 
 class EchoEvidenceTest {
     @Test fun overlapSecondsHandlesNullSingleAndMultipleIntervals() {
@@ -23,6 +26,19 @@ class EchoEvidenceTest {
     @Test fun defaultTtsDecisionRetainsPauseAndResume() {
         assertTrue(shouldPauseForTts(false))
         assertFalse(shouldPauseForTts(true))
+    }
+
+    @Test fun keepListeningSelectionDoesNotPauseSegmenterForQueuedSpeech() {
+        val sentence = javaClass.getResourceAsStream("/zh_01_sentence_16k.wav")!!.use { bytes ->
+            java.nio.ByteBuffer.wrap(bytes.readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply { position(44) }
+                .let { buffer -> FloatArray(buffer.remaining() / 2) { buffer.short / 32768f } }
+        }
+        val core = SegmenterCore()
+        val pauseForTts = shouldPauseForTts(keepListening = true)
+        if (pauseForTts) core.pause()
+        val parts = core.ingest(FloatArray(24000) + sentence + FloatArray(32000), 1000).ifEmpty { core.finishPending() }
+        assertEquals(1, parts.size)
+        assertTrue(parts.single().samples.size > 96000)
     }
 
     @Test fun ttsRouteSwitchBackToMediaRestoresMediaAttributes() {
@@ -79,5 +95,48 @@ class EchoEvidenceTest {
             zip.delete()
             directory.deleteRecursively()
         }
+    }
+
+    @Test fun catchUpRateCapsAtTwelve() {
+        assertEquals(1.0f, ttsRate(0))
+        assertEquals(1.2f, ttsRate(1))
+        assertEquals(1.2f, ttsRate(3))
+        assertEquals(1.2f, ttsRate(10))
+    }
+
+    @Test fun timeoutScalesWithCodePointCount() {
+        assertEquals(30_000L, ttsTimeoutMs(""))
+        assertEquals(30_000L, ttsTimeoutMs("a".repeat(50)))
+        assertEquals(50_000L, ttsTimeoutMs("a".repeat(100)))
+        assertEquals(130_000L, ttsTimeoutMs("a".repeat(300)))
+    }
+
+    @Test fun fifoQueueReadsEveryRequestInOrder() = runBlocking {
+        val played = mutableListOf<String>()
+        val rates = mutableListOf<Float>()
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val queue = TtsQueue(this) { request, rate ->
+            if (request.text == "utterance-0") {
+                firstStarted.complete(Unit)
+                releaseFirst.await()
+            }
+            played += request.text
+            rates += rate
+            Spoken(1.0, 1.1, 1.2, "")
+        }
+        queue.enqueue(TtsRequest("utterance-0", Locale.US)) { _, _, _ -> }
+        firstStarted.await()
+        repeat(4) { index -> queue.enqueue(TtsRequest("utterance-" + (index + 1), Locale.US)) { _, _, _ -> } }
+        releaseFirst.complete(Unit)
+        queue.drain()
+        assertEquals((0..4).map { "utterance-$it" }, played)
+        assertEquals(5, played.size)
+        assertEquals(listOf(1.0f, 1.2f, 1.2f, 1.2f, 1.0f), rates)
+    }
+
+    @Test fun realtimeHeaderAppendsRateAndBacklogAfterExistingFields() {
+        assertEquals("tts_rate,tts_backlog", REALTIME_CSV_HEADER.split(',').takeLast(2).joinToString(","))
+        assertEquals(29, REALTIME_CSV_HEADER.split(',').size)
     }
 }
