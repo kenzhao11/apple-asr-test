@@ -6,6 +6,17 @@ import kotlin.math.log10
 import kotlin.math.sqrt
 
 const val E2E_HEADER = "id,wav,mic_mode,silence_ms,lang,asr_text,tr_text,seg_audio_s,queue_wait_s,asr_s,tr_first_s,tr_full_s,tts_start_s,e2e_text_s,e2e_first_char_s,e2e_voice_s,mem_mb,error,wall_end_s,audio_clock_s,seg_peak,seg_p95_db,noise_floor_db"
+const val CSV_HEADER = "$E2E_HEADER,seg_start_wall_s,tts_overlap_s,tts_route,keep_listening"
+
+fun shouldPauseForTts(keepListening: Boolean) = !keepListening
+
+fun overlapSeconds(start: Double?, end: Double?, intervals: List<Pair<Double, Double>>): Double? {
+    if (start == null || end == null) return null
+    if (end <= start) return 0.0
+    return intervals.sumOf { (voiceStart, voiceEnd) ->
+        (minOf(end, voiceEnd) - maxOf(start, voiceStart)).coerceAtLeast(0.0)
+    }
+}
 
 fun e2eEnd(sessionStart: Double, wall: Double?, audioEnd: Double): Pair<Double, Boolean> =
     if (wall == null) sessionStart + audioEnd to true else sessionStart + wall to false

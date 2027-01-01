@@ -1,18 +1,21 @@
 package com.kenzhao.facetranslate.test
 
 import android.view.WindowManager
+import android.media.AudioManager
 import androidx.compose.runtime.*
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.*
 
-private const val HEADER = E2E_HEADER
+private const val HEADER = CSV_HEADER
 
 class E2ERunner(private val activity: MainActivity, private val scope: CoroutineScope) {
     var mode by mutableStateOf("measurement")
     var silence by mutableIntStateOf(1000)
     var relay by mutableStateOf("http://192.168.0.4:8766/tr")
     var readAloud by mutableStateOf(true)
+    var keepListening by mutableStateOf(false)
+    var ttsRoute by mutableStateOf("媒体")
     var running by mutableStateOf(false)
     var processing by mutableStateOf(false)
     var speechTesting by mutableStateOf(false)
@@ -38,6 +41,11 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
     private lateinit var zip: File
     var canUpload by mutableStateOf(false)
     private var failure = ""
+    private val ttsIntervals = mutableListOf<Pair<Double, Double>>()
+    private var rawWriter: Pcm16WavWriter? = null
+    private var originalAudioMode = AudioManager.MODE_NORMAL
+    private var originalSpeakerOn = false
+    private var routedThisSession = false
 
     private fun record(message: String) { log += "$message\n" }
     fun fail(message: String) {
@@ -69,20 +77,44 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         lastReport = 0.0
         wallClockByAudioSample.clear()
         rows.clear()
+        ttsIntervals.clear()
+        speech.setRoute(ttsRoute)
         transcript = ""
         translation = ""
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val audioManager = activity.getSystemService(AudioManager::class.java)
+        originalAudioMode = audioManager.mode
+        originalSpeakerOn = audioManager.isSpeakerphoneOn
+        routedThisSession = ttsRoute == "通话"
+        if (routedThisSession) {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioManager.isSpeakerphoneOn = true
+            record("tts_route=通话 communication_device_api=legacy_speakerphone isSpeakerphoneOn=${audioManager.isSpeakerphoneOn}")
+        } else record("tts_route=媒体 audio_mode=${audioManager.mode} speaker_on=${audioManager.isSpeakerphoneOn}")
+        if (!files) {
+            try {
+                rawWriter = Pcm16WavWriter(File(directory, "session_raw.wav")) { message ->
+                    activity.runOnUiThread { record(message) }
+                }
+            }
+            catch (e: Exception) { rawWriter = null; record("session_raw.wav open failed: $e") }
+        } else rawWriter = null
         running = true
         status = "加载 $DEFAULT_ENGINE 模型"
         model = scope.async(Dispatchers.IO) { runCatching { engine.load() } }
         input = scope.launch {
             try {
-                if (files) feedRecordedFiles() else capture(mode, ::record, ::accept)
+                if (files) feedRecordedFiles() else capture(mode, ::record, ::accept, rawWriter,
+                    { "audio_mode=${audioManager.mode} speaker_on=${audioManager.isSpeakerphoneOn} music_volume=${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)} voice_call_volume=${audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}" },
+                    ttsRoute, keepListening)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 fail(e.toString())
             } finally {
+                try { rawWriter?.close() } catch (e: Exception) { record("session_raw.wav close failed: $e") }
+                rawWriter = null
+                restoreRoute()
                 if (running) stop()
             }
         }
@@ -146,6 +178,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         val number = ++id
         val predecessor = pending
         val wall = wallClockByAudioSample.ceilingEntry(kotlin.math.round(segment.endTime * 16000).toLong())?.value
+        val startWall = wallClockByAudioSample.ceilingEntry(kotlin.math.round(segment.startTime * 16000).toLong())?.value
         pending = scope.launch {
             val wav = File(directory, "$number.wav")
             var error = if (segment.tooShort) "too_short" else ""
@@ -160,7 +193,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             val queued = now()
             predecessor?.join()
             try {
-                process(number, wav, segment, queued, wall, error)
+                process(number, wav, segment, queued, wall, startWall, error)
             } catch (e: Exception) {
                 ensureActive()
                 fail(e.toString())
@@ -168,8 +201,8 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         }
     }
 
-    private suspend fun process(number: Int, wav: File, segment: Segment, queued: Double, wall: Double?, initial: String) {
-        val fields = Array(23) { "" }
+    private suspend fun process(number: Int, wav: File, segment: Segment, queued: Double, wall: Double?, startWall: Double?, initial: String) {
+        val fields = Array(27) { "" }
         fields[0] = number.toString()
         fields[1] = if (segment.tooShort) "" else wav.name
         fields[2] = mode
@@ -180,6 +213,10 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         fields[20] = diagnosticNumber(features.peak)
         fields[21] = diagnosticNumber(features.p95Db)
         fields[22] = diagnosticNumber(segment.noiseFloorDb)
+        fields[23] = startWall?.seconds().orEmpty()
+        fields[24] = overlapSeconds(startWall, wall, ttsIntervals)?.let(::diagnosticNumber).orEmpty()
+        fields[25] = ttsRoute
+        fields[26] = if (keepListening) "1" else "0"
         if (initial.isEmpty()) {
             fields[8] = (now() - queued).seconds()
             fields[18] = wall?.seconds().orEmpty()
@@ -235,18 +272,32 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         fields[14] = (elapsed - result.full + result.first).coerceAtLeast(0.0).seconds()
         if (result.text.isBlank()) fields[17] = "empty_translation"
         else if (readAloud) {
-            core.pause()
+            val pauseForTts = shouldPauseForTts(keepListening)
+            if (pauseForTts) core.pause()
             try {
                 val voice = speech.say(result.text, if (chinese) Locale.US else Locale.SIMPLIFIED_CHINESE)
                 fields[17] = voice.error
                 voice.start?.let {
                     fields[12] = (it - voice.call).seconds()
                     fields[15] = (it - end).seconds()
+                    synchronized(ttsIntervals) { ttsIntervals += (it - sessionStart) to ((voice.end ?: now()) - sessionStart) }
                 }
             } finally {
-                delay(200)
-                core.resume()
+                if (pauseForTts) {
+                    delay(200)
+                    core.resume()
+                }
             }
+        }
+    }
+
+    private fun restoreRoute() {
+        if (routedThisSession) {
+            val audioManager = activity.getSystemService(AudioManager::class.java)
+            audioManager.isSpeakerphoneOn = originalSpeakerOn
+            audioManager.mode = originalAudioMode
+            record("tts_route restored audio_mode=${audioManager.mode} speaker_on=${audioManager.isSpeakerphoneOn}")
+            routedThisSession = false
         }
     }
 
@@ -256,9 +307,11 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         running = false
         activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         status = "停止收音，处理队列…"
+        restoreRoute()
         scope.launch {
             try {
                 input?.cancelAndJoin()
+                restoreRoute()
                 core.finishPending().forEach(::enqueue)
                 pending?.join()
                 model.await()
