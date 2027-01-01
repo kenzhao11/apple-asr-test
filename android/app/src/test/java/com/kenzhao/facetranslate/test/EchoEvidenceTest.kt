@@ -99,11 +99,12 @@ class EchoEvidenceTest {
         }
     }
 
-    @Test fun catchUpRateCapsAtTwelve() {
+    @Test fun catchUpRateUsesThreeTiers() {
         assertEquals(1.0f, ttsRate(0))
         assertEquals(1.2f, ttsRate(1))
-        assertEquals(1.2f, ttsRate(3))
-        assertEquals(1.2f, ttsRate(10))
+        assertEquals(1.4f, ttsRate(2))
+        assertEquals(1.4f, ttsRate(3))
+        assertEquals(1.4f, ttsRate(10))
     }
 
     @Test fun timeoutScalesWithCodePointCount() {
@@ -150,7 +151,7 @@ class EchoEvidenceTest {
         stopping.join()
         assertEquals((0..4).map { "utterance-$it" }, played)
         assertEquals(5, played.size)
-        assertEquals(listOf(1.0f, 1.2f, 1.2f, 1.2f, 1.0f), rates)
+        assertEquals(listOf(1.0f, 1.4f, 1.4f, 1.2f, 1.0f), rates)
         assertEquals(listOf("restored"), routeLog)
         assertEquals(csvLine("silence_token", "0.100") + csvLine("utterance-0"), output.toString())
     } }

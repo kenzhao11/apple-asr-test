@@ -11,9 +11,14 @@ const val CSV_HEADER = "$E2E_HEADER,seg_start_wall_s,tts_overlap_s,tts_route,kee
 fun shouldPauseForTts(keepListening: Boolean) = !keepListening
 
 const val REALTIME_CSV_HEADER = "$CSV_HEADER,tts_rate,tts_backlog"
-const val MAX_TTS_RATE = 1.2f
+const val CATCH_UP_TTS_RATE = 1.2f
+const val MAX_TTS_RATE = 1.4f
 
-fun ttsRate(backlog: Int): Float = if (backlog > 0) MAX_TTS_RATE else 1.0f
+fun ttsRate(backlog: Int): Float = when {
+    backlog >= 2 -> MAX_TTS_RATE
+    backlog == 1 -> CATCH_UP_TTS_RATE
+    else -> 1.0f
+}
 
 fun ttsTimeoutMs(text: String): Long = maxOf(30_000L, 10_000L + 400L * text.codePointCount(0, text.length))
 
@@ -57,6 +62,60 @@ fun isSilenceText(text: String): Boolean {
     return Regex("[\\s\\p{P}\\p{S}]*(?:/\\s*sil|sil)(?:[\\s\\p{P}\\p{S}]+(?:/\\s*sil|sil))*[\\s\\p{P}\\p{S}]*")
         .matches(normalized)
 }
+
+private val repeatSeparators = Regex("""[\p{P}\p{Z}\s]""")
+internal const val ECHO_SUSPECT = "echo_suspect"
+private const val ECHO_SUBTITLE = "疑似回声"
+
+fun isRepeatHallucination(text: String): Boolean {
+    if (isSilenceText(text)) return false
+    val symbols = text.lowercase(Locale.ROOT).replace(repeatSeparators, "").codePoints().toArray()
+    val length = symbols.size
+    for (unit in 2..minOf(20, length / 2)) {
+        if (length % unit == 0 && (unit until length).all { symbols[it] == symbols[it % unit] }) return true
+    }
+    val minimumCoverage = length / 2 + length % 2
+    for (unit in 1..minOf(12, length / 3)) {
+        val requiredCopies = maxOf(3, (minimumCoverage + unit - 1) / unit)
+        val repeatedLength = unit * requiredCopies
+        var matching = 0
+        for (index in unit until length) {
+            matching = if (symbols[index] == symbols[index - unit]) matching + 1 else 0
+            if (matching >= repeatedLength - unit) return true
+        }
+    }
+    return false
+}
+
+internal suspend fun routeRecognizedText(
+    fields: Array<String>,
+    keepListening: Boolean,
+    overlapSeconds: Double?,
+    showSubtitles: (String, String) -> Unit,
+    translate: suspend () -> TtsRequest?,
+): TtsRequest? {
+    val text = fields[5]
+    when {
+        text.isBlank() -> fields[17] = "empty_asr"
+        isSilenceText(text) -> fields[17] = "silence_token"
+        keepListening && (overlapSeconds ?: 0.0) > 0.0 && isRepeatHallucination(text) -> {
+            fields[17] = ECHO_SUSPECT
+            showSubtitles(text, ECHO_SUBTITLE)
+        }
+        else -> return translate()
+    }
+    return null
+}
+
+internal fun finishImmediateRow(fields: Array<String>, fail: (String) -> Unit, write: (Array<String>) -> Unit) {
+    val error = fields[17]
+    if (error.isNotEmpty() && error !in nonFailingAsrStatuses && !error.split(';').contains("e2e_clock_fallback")) {
+        fail(error)
+    }
+    write(fields)
+}
+
+private val nonFailingAsrStatuses = setOf("empty_asr", "silence_token", ECHO_SUSPECT)
 
 data class SegmentFeatures(val peak: Double, val p95Db: Double)
 

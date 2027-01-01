@@ -2,6 +2,10 @@ package com.kenzhao.facetranslate.test
 
 import kotlin.math.*
 
+private const val INTERVIEW_MIN_S = 6.0
+private const val INTERVIEW_MAX_S = 12.0
+private const val INTERVIEW_WINDOW_MS = 300
+
 data class Segment(
     val samples: FloatArray,
     val startTime: Double,
@@ -11,6 +15,7 @@ data class Segment(
 )
 
 class SegmenterCore {
+    var interviewCut = false
     var elapsedSamples = 0L
         private set
     private val noiseFrames = mutableListOf<Double>()
@@ -136,12 +141,46 @@ class SegmenterCore {
                 result += finish(lastVoicedEnd)
                 continue
             }
-            if (active.size >= maxSize) result += finish(frameStart)
+            if (interviewCut && active.size >= (INTERVIEW_MAX_S * 16000).toInt()) {
+                result += cutAtQuietWindow()
+            } else if (active.size >= maxSize) result += finish(frameStart)
         }
         return result
     }
 
-    fun finishPending(): List<Segment> = if (opened && active.isNotEmpty()) listOf(finish(lastVoicedEnd)) else emptyList()
+    fun finishPending(): List<Segment> = if (opened && active.isNotEmpty()) {
+        val end = if (interviewCut) elapsedSamples / 16000.0 else lastVoicedEnd
+        listOf(finish(end))
+    } else emptyList()
+
+    private fun cutAtQuietWindow(): Segment {
+        val firstSample = (INTERVIEW_MIN_S * 16000).toInt()
+        val lastSample = (INTERVIEW_MAX_S * 16000).toInt()
+        val windowFrames = INTERVIEW_WINDOW_MS * 16 / frameSize
+        val levels = DoubleArray((lastSample - firstSample) / frameSize) { index ->
+            val offset = firstSample + index * frameSize
+            var energy = 0.0
+            for (sample in offset until offset + frameSize) energy += (active[sample] * active[sample]).toDouble()
+            20.0 * log10(max(sqrt(energy / frameSize), 0.00001))
+        }
+        var quietest = 0
+        var lowest = Double.POSITIVE_INFINITY
+        for (start in 0..levels.size - windowFrames) {
+            var total = 0.0
+            for (index in start until start + windowFrames) total += levels[index]
+            if (total < lowest) {
+                lowest = total
+                quietest = start
+            }
+        }
+        val cut = firstSample + quietest * frameSize + windowFrames * frameSize / 2
+        val cutTime = ((startTime * 16000).roundToLong() + cut) / 16000.0
+        val output = Segment(FloatArray(cut) { active[it] }, startTime, cutTime, false, openedNoiseFloor)
+        active.subList(0, cut).clear()
+        startTime = cutTime
+        lastVoicedEnd = max(lastVoicedEnd, cutTime)
+        return output
+    }
     private val referenceLevel: Double
         get() {
             if (referenceFrameCount == 0) return -50.0

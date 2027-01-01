@@ -74,6 +74,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             return
         }
         core.reset()
+        core.interviewCut = keepListening
         id = 0
         pending = null
         sessionStart = 0.0
@@ -237,24 +238,24 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                 fields[5] = withContext(Dispatchers.IO) { engine.recognize(segment.samples, 16000) }
                 fields[9] = (now() - began).seconds()
                 fields[16] = pss().seconds()
-                when {
-                    fields[5].isBlank() -> fields[17] = "empty_asr"
-                    isSilenceText(fields[5]) -> fields[17] = "silence_token"
-                    else -> {
-                        request = translateAndSpeak(fields, end)
-                        if (fallback) fields[17] = appendError(fields[17], "e2e_clock_fallback")
-                    }
+                val overlap = if (keepListening) rawOverlapForSegment(startWall, wall) else null
+                request = routeRecognizedText(fields, keepListening, overlap, { original, label ->
+                    transcript = original
+                    translation = label
+                }) {
+                    val translated = translateAndSpeak(fields, end)
+                    if (fallback) fields[17] = appendError(fields[17], "e2e_clock_fallback")
+                    translated
                 }
             } catch (e: Throwable) {
                 currentCoroutineContext().ensureActive()
                 fields[17] = "asr_error: $e"
             }
         }
-        if (fields[17].isNotEmpty() && fields[17] != "empty_asr" && fields[17] != "silence_token" && !fields[17].split(';').contains("e2e_clock_fallback")) fail(fields[17])
         val voice = request
         if (voice == null) {
             if (keepListening) fields[24] = overlapForSegment(startWall, wall)
-            writeCsvRow(fields)
+            finishImmediateRow(fields, ::fail, ::writeCsvRow)
             return
         }
         val interval = TtsInterval()
@@ -324,8 +325,11 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         if (rows.size > 20) rows.removeAt(20)
     }
 
+    private fun rawOverlapForSegment(start: Double?, end: Double?): Double? =
+        ttsOverlapSeconds(start, end, ttsIntervals, now() - sessionStart)
+
     private fun overlapForSegment(start: Double?, end: Double?): String =
-        ttsOverlapSeconds(start, end, ttsIntervals, now() - sessionStart)?.let(::diagnosticNumber).orEmpty()
+        rawOverlapForSegment(start, end)?.let(::diagnosticNumber).orEmpty()
 
     private fun writeCsvRow(fields: Array<String>) {
         evidenceCsvWriter.write(csvLine(*fields))
