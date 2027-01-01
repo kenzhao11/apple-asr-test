@@ -9,22 +9,36 @@ import kotlinx.coroutines.*
 
 data class Spoken(val call: Double, val start: Double?, val end: Double?, val error: String)
 
-class Speech(context: Context, private val log: (String) -> Unit) {
-    private val ready = CompletableDeferred<Int>()
-    private val tts = TextToSpeech(context.applicationContext) { status -> ready.complete(status) }
-    private var sequence = 0L
-    @Volatile private var active: String? = null
+class TtsRouteController(private val applyAttributes: (Int, Int) -> Unit) {
     var route: String = "媒体"
         private set
 
     fun setRoute(value: String) {
         route = value
-        if (value == "通话") {
-            tts.setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build())
+        val usage = if (value == "通话") {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        } else {
+            AudioAttributes.USAGE_MEDIA
         }
+        applyAttributes(usage, AudioAttributes.CONTENT_TYPE_SPEECH)
+    }
+}
+
+class Speech(context: Context, private val log: (String) -> Unit) {
+    private val ready = CompletableDeferred<Int>()
+    private val tts = TextToSpeech(context.applicationContext) { status -> ready.complete(status) }
+    private var sequence = 0L
+    @Volatile private var active: String? = null
+    private val routeController = TtsRouteController { usage, contentType ->
+        tts.setAudioAttributes(AudioAttributes.Builder()
+            .setUsage(usage)
+            .setContentType(contentType)
+            .build())
+    }
+    val route get() = routeController.route
+
+    fun setRoute(value: String) {
+        routeController.setRoute(value)
     }
 
     suspend fun say(text: String, locale: Locale): Spoken {
