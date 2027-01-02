@@ -49,17 +49,12 @@ private suspend fun xcheckFileRow(file: File, nano: AsrEngine, sv: AsrEngine): S
         nanoText = nano.recognize(wave.samples, wave.sampleRate)
         nanoSeconds = diagnosticNumber((System.nanoTime() - began) / 1e9)
         currentCoroutineContext().ensureActive()
-        decision = when {
-            nanoText.isBlank() -> "empty"
-            isSilenceText(nanoText) -> "silence"
-            isFillerOnly(nanoText) -> "filler"
-            else -> {
-                began = System.nanoTime()
-                svText = sv.recognize(wave.samples, wave.sampleRate)
-                svSeconds = diagnosticNumber((System.nanoTime() - began) / 1e9)
-                val value = xcheckScore(nanoText, svText)
-                score = diagnosticNumber(value)
-                if (value < XCHECK_MIN_SCORE) "xcheck_reject" else "keep"
+        began = System.nanoTime()
+        svText = sv.recognize(wave.samples, wave.sampleRate)
+        svSeconds = diagnosticNumber((System.nanoTime() - began) / 1e9)
+        decision = xcheckBatchDecision(nanoText, svText).also { value ->
+            if (value in setOf("xcheck_reject", "keep")) {
+                score = diagnosticNumber(xcheckScore(nanoText, svText))
             }
         }
     } catch (failure: Exception) {
@@ -73,4 +68,14 @@ private suspend fun xcheckFileRow(file: File, nano: AsrEngine, sv: AsrEngine): S
         error = failure.toString()
     }
     return csvLine(file.name, nanoText, svText, score, decision, nanoSeconds, svSeconds, error)
+}
+
+internal fun xcheckBatchDecision(nano: String, sv: String): String = when {
+    nano.isBlank() -> "empty"
+    isSilenceText(nano) && isFillerOnly(sv) -> "filler"
+    isSilenceText(nano) && !isSilenceText(sv) -> "xcheck_reject"
+    isSilenceText(nano) -> "silence"
+    isFillerOnly(nano) -> "filler"
+    xcheckScore(nano, sv) < XCHECK_MIN_SCORE -> "xcheck_reject"
+    else -> "keep"
 }

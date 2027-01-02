@@ -117,7 +117,7 @@ class XcheckTest {
             }
         }
         val nano = engine("nano") { if (it == 0.25f) "你好" else "the" }
-        val sv = engine("sv") { if (it == 0.25f) "你好" else "嗯" }
+        val sv = engine("sv") { if (it == 0.25f) "你好" else if (it == 0.5f) "嗯" else "/sil" }
         runXcheckBatch(xcheckWavFiles(input), output, nano, sv) { index, total, file ->
             events += "$index/$total " + file.name
         }
@@ -129,6 +129,15 @@ class XcheckTest {
         assertEquals(listOf("c.wav", "the", "嗯", "0.000", "xcheck_reject"), rows[3].split(',').take(5))
         assertEquals(listOf("nano load", "sv load", "1/3 a.WAV", "nano 0.25", "sv 0.25", "2/3 b.wav",
             "3/3 c.wav", "nano 0.5", "sv 0.5", "sv unload", "nano unload"), events)
+    }
+
+    @Test fun batchUsesSenseVoiceToResolveNanoSilenceAndFiller() {
+        assertEquals("filler", xcheckBatchDecision("/sil", "嗯。"))
+        assertEquals("filler", xcheckBatchDecision("/sil", "啊"))
+        assertEquals("xcheck_reject", xcheckBatchDecision("/sil", "有词"))
+        assertEquals("silence", xcheckBatchDecision("/sil", "/sil"))
+        assertEquals("empty", xcheckBatchDecision("", "嗯"))
+        assertEquals("keep", xcheckBatchDecision("普通句子", "普通句子"))
     }
 
     @Test fun routesEveryRecordedS20ComparisonAtTheRequiredThreshold() {

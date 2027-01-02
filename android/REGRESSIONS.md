@@ -4,6 +4,7 @@
 
 - 继续收音时，Nano 会把本机朗读残音、尾音或静音识别为通顺的假句子。保留重复回声拦截，再过滤纯语气词，并用 SenseVoice 对同一段复核。低于 0.40 的段只标字幕，SenseVoice 不可用时照常翻译和朗读并记录原因。
 - XcheckTest 覆盖 S20 取证文本的分数、无朗读重叠时的拦截、引擎不可用时的放行、CSV 输出和坏文件后继续处理。QA 在 S20 批量核对标注素材，实时采集和朗读由 Hark 验收。
+- QA 发现 Nano 返回 /sil、但 SenseVoice 返回纯语气词时不能按静音归类。批量 xcheck 对每个可读 WAV 依次调用 Nano 与 SenseVoice，只有两边都报静音时才归为 silence；SenseVoice 的语气词则归为 filler。
 
 ## 0.2.0c 连续说
 
