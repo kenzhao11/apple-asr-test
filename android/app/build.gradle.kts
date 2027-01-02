@@ -12,7 +12,7 @@ android {
         applicationId = "com.kenzhao.facetranslate.test"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
+        versionCode = 10
         versionName = "0.2.0e-diag"
         ndk { abiFilters += "arm64-v8a" }
     }

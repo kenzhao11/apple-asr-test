@@ -224,6 +224,13 @@ class EchoEvidenceTest {
         assertNull(speakerDeviceType(types.filterNot { it == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }))
     }
 
+    @Test fun sessionOptionsLogRecordsWhetherTranslatedSpeechIsEnabled() {
+        assertEquals("session_options mode=voiceChat silence_ms=1000 read_aloud=true keep_listening=true tts_route=通话",
+            sessionOptionsLine("voiceChat", 1000, true, true, "通话"))
+        assertEquals("session_options mode=voiceChat silence_ms=1000 read_aloud=false keep_listening=true tts_route=通话",
+            sessionOptionsLine("voiceChat", 1000, false, true, "通话"))
+    }
+
     @Test fun ttsLogRowEscapesTranslationAndMatchesHeader() {
         val text = "\u4ed6\u8bf4 \"\u4f60\u597d,\u670b\u53cb\"\u3002"
         val reference = TtsReference(3, text, "zh-CN", 1.2f, 1.23456, 2.34567)

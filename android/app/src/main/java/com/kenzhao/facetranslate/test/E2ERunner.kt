@@ -92,6 +92,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         ttsIntervals.clear()
         ttsReferences.clear()
         ttsReferenceSequence = 0
+        record(sessionOptionsLine(mode, silence, readAloud, keepListening, ttsRoute))
         speech.setRoute(ttsRoute)
         transcript = ""
         translation = ""
@@ -310,9 +311,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             interval.end = (spoken.end ?: now()) - sessionStart
             applyQueuedVoice(fields, spoken, end, rate, backlog)
             fields[24] = overlapForSegment(startWall, wall)
-            if (spoken.error.isNotEmpty()) {
-                fail(spoken.error)
-            }
+            if (spoken.error.isNotEmpty()) fail(spoken.error)
             writeCsvRow(fields)
         }
     }
@@ -367,9 +366,11 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         val reference = beginTtsReference(request, rate)
         val spoken = speech.say(request.text, request.locale, rate) { started ->
             updateTtsReferenceStart(reference, started)
+            record("tts_reference n=$reference event=onStart session_s=${(started - sessionStart).seconds()}")
             onStarted(started)
         }
         finishTtsReference(reference, spoken)
+        record("tts_reference n=$reference event=onDone session_s=${(spoken.end?.minus(sessionStart) ?: Double.NaN).seconds()} error=${spoken.error}")
         return spoken
     }
 
@@ -437,6 +438,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             if (Build.VERSION.SDK_INT >= 31) audioManager.clearCommunicationDevice()
             else audioManager.isSpeakerphoneOn = originalSpeakerOn
             audioManager.mode = originalAudioMode
+            record("tts_audio_restored music_volume=${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)} voice_call_volume=${audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}")
             record("tts_route restored audio_mode=${audioManager.mode} speaker_on=${if (Build.VERSION.SDK_INT < 31) audioManager.isSpeakerphoneOn else audioManager.communicationDevice?.type}")
             routedThisSession = false
         }
@@ -455,7 +457,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                     input?.cancelAndJoin()
                     core.finishPending().forEach(::enqueue)
                     pending?.join()
-                    speaking?.drain(::restoreRoute)
+                    speaking?.drain { if (routedThisSession) restoreRoute() }
                 } finally {
                     withContext(NonCancellable + Dispatchers.IO) {
                         pending?.join()
@@ -464,6 +466,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                         unloadModels()
                     }
                 }
+                if (routedThisSession) restoreRoute()
                 persistSessionEvidence()
                 withContext(Dispatchers.IO) { zipWavs(directory, zip) }
                 canUpload = true
@@ -487,6 +490,10 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                 val originalMode = audioManager?.mode
                 val originalSpeaker = audioManager?.takeIf { Build.VERSION.SDK_INT < 31 }?.isSpeakerphoneOn
                 speech.setRoute(ttsRoute)
+                if (audioManager == null) {
+                    val mediaAudio = activity.getSystemService(AudioManager::class.java)
+                    record("tts_route=媒体 audio_mode=${mediaAudio.mode} speaker_on=${mediaAudio.isSpeakerphoneOn}")
+                }
                 try {
                     if (audioManager != null) {
                         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -502,6 +509,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                         if (Build.VERSION.SDK_INT >= 31) audioManager.clearCommunicationDevice()
                         else if (originalSpeaker != null) audioManager.isSpeakerphoneOn = originalSpeaker
                         audioManager.mode = originalMode
+                        record("tts_audio_restored music_volume=${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)} voice_call_volume=${audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}")
                     }
                 }
                 status = failure.ifEmpty { "朗读测试完成" }

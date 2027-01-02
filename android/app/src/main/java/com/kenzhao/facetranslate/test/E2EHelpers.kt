@@ -100,6 +100,9 @@ internal data class TtsReference(val n: Int, val text: String, val locale: Strin
     val start: Double, val end: Double)
 
 internal fun ttsLogHeader() = "n,text,locale,rate,start_s,end_s,file"
+internal fun sessionOptionsLine(mode: String, silenceMs: Int, readAloud: Boolean,
+    keepListening: Boolean, ttsRoute: String) =
+    "session_options mode=$mode silence_ms=$silenceMs read_aloud=$readAloud keep_listening=$keepListening tts_route=$ttsRoute"
 internal fun ttsLogRow(reference: TtsReference, fileName: String): String = csvLine(
     reference.n, reference.text, reference.locale, reference.rate,
     diagnosticNumber(reference.start), diagnosticNumber(reference.end), fileName,
