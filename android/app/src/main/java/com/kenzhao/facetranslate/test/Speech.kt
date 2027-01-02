@@ -4,6 +4,8 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.os.Bundle
+import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.*
 
@@ -40,6 +42,44 @@ class Speech(context: Context, private val log: (String) -> Unit) {
 
     fun setRoute(value: String) {
         routeController.setRoute(value)
+    }
+
+    suspend fun synthesizeToFile(text: String, locale: Locale, rate: Float, file: File): String {
+        val id = "reference-${++sequence}"
+        val finished = CompletableDeferred<String>()
+        return try {
+            check(withTimeout(3000) { ready.await() } == TextToSpeech.SUCCESS) { "tts_init_failed" }
+            if (tts.setLanguage(locale) < 0) error("voice_nil")
+            check(tts.setSpeechRate(rate) == TextToSpeech.SUCCESS) { "tts_set_rate_failed" }
+            appliedRate = rate
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String) = Unit
+                override fun onDone(utteranceId: String) {
+                    if (utteranceId == id) finished.complete("")
+                }
+                override fun onError(utteranceId: String) {
+                    if (utteranceId == id) finished.complete("tts_synthesis_error")
+                }
+                override fun onError(utteranceId: String, errorCode: Int) {
+                    if (utteranceId == id) finished.complete("tts_synthesis_error: ${errorCode}")
+                }
+                override fun onStop(utteranceId: String, interrupted: Boolean) {
+                    if (utteranceId == id) finished.complete("tts_synthesis_stopped")
+                }
+            })
+            val result = tts.synthesizeToFile(text, Bundle(), file, id)
+            if (result != TextToSpeech.SUCCESS) "tts_synthesis_rejected: ${result}"
+            else withTimeout(ttsTimeoutMs(text)) { finished.await() }
+        } catch (error: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            tts.stop()
+            error.toString()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            error.toString()
+        }
     }
 
     suspend fun say(

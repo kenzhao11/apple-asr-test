@@ -147,10 +147,21 @@ class Pcm16WavWriter(file: File, private val onError: (String) -> Unit = {}) : A
 
 fun zipWavs(directory: File, zip: File) {
     ZipOutputStream(zip.outputStream().buffered()).use { output ->
-        for (file in checkNotNull(directory.listFiles()).filter { it.extension == "wav" }) {
-            output.putNextEntry(ZipEntry(file.name))
-            file.inputStream().use { it.copyTo(output) }
-            output.closeEntry()
+        fun addFiles(folder: File, prefix: String = "") {
+            for (file in checkNotNull(folder.listFiles()).sortedBy { it.name }) {
+                if (file.isDirectory) {
+                    val path = "$prefix${file.name}/"
+                    if (checkNotNull(file.list()).isEmpty()) {
+                        output.putNextEntry(ZipEntry(path))
+                        output.closeEntry()
+                    } else addFiles(file, path)
+                } else {
+                    output.putNextEntry(ZipEntry(prefix + file.name))
+                    file.inputStream().use { it.copyTo(output) }
+                    output.closeEntry()
+                }
+            }
         }
+        addFiles(directory)
     }
 }

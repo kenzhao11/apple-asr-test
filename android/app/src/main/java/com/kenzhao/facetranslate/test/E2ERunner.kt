@@ -2,6 +2,8 @@ package com.kenzhao.facetranslate.test
 
 import android.view.WindowManager
 import android.media.AudioManager
+import android.media.AudioDeviceInfo
+import android.os.Build
 import androidx.compose.runtime.*
 import java.io.File
 import java.util.Locale
@@ -43,14 +45,18 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
     var canUpload by mutableStateOf(false)
     private var failure = ""
     private val ttsIntervals = mutableListOf<TtsInterval>()
+    private val ttsReferences = mutableListOf<TtsReference>()
+    private var ttsReferenceSequence = 0
     private var rawWriter: Pcm16WavWriter? = null
     private var originalAudioMode = AudioManager.MODE_NORMAL
     private var originalSpeakerOn = false
+    private var audioManagerForRoute: AudioManager? = null
     private var routedThisSession = false
     private var speaking: TtsQueue? = null
     private lateinit var evidenceCsvWriter: EvidenceCsvWriter
 
-    private fun record(message: String) { log += "$message\n" }
+    private val logLock = Any()
+    private fun record(message: String) { synchronized(logLock) { log = log + message + "\n" } }
     fun fail(message: String) {
         failure = message
         status = message
@@ -84,18 +90,20 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         rows.clear()
         speaking = if (keepListening) TtsQueue(scope, ::fail, ::speakQueued) else null
         ttsIntervals.clear()
+        ttsReferences.clear()
+        ttsReferenceSequence = 0
         speech.setRoute(ttsRoute)
         transcript = ""
         translation = ""
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val audioManager = activity.getSystemService(AudioManager::class.java)
+        audioManagerForRoute = audioManager
         originalAudioMode = audioManager.mode
         originalSpeakerOn = audioManager.isSpeakerphoneOn
         routedThisSession = ttsRoute == "通话"
         if (routedThisSession) {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            audioManager.isSpeakerphoneOn = true
-            record("tts_route=通话 communication_device_api=legacy_speakerphone isSpeakerphoneOn=${audioManager.isSpeakerphoneOn}")
+            configureSpeakerRoute(audioManager)
         } else record("tts_route=媒体 audio_mode=${audioManager.mode} speaker_on=${audioManager.isSpeakerphoneOn}")
         if (!files) {
             try {
@@ -338,7 +346,9 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             if (!shouldPauseForTts(keepListening)) return voiceRequest
             core.pause()
             try {
+                val reference = beginTtsReference(voiceRequest, 1.0f)
                 val voice = speech.say(voiceRequest.text, voiceRequest.locale)
+                finishTtsReference(reference, voice)
                 fields[17] = voice.error
                 voice.start?.let {
                     fields[12] = (it - voice.call).seconds()
@@ -353,8 +363,54 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         return null
     }
 
-    private suspend fun speakQueued(request: TtsRequest, rate: Float, onStarted: (Double) -> Unit): Spoken =
-        speech.say(request.text, request.locale, rate, onStarted)
+    private suspend fun speakQueued(request: TtsRequest, rate: Float, onStarted: (Double) -> Unit): Spoken {
+        val reference = beginTtsReference(request, rate)
+        val spoken = speech.say(request.text, request.locale, rate) { started ->
+            updateTtsReferenceStart(reference, started)
+            onStarted(started)
+        }
+        finishTtsReference(reference, spoken)
+        return spoken
+    }
+
+    private fun beginTtsReference(request: TtsRequest, rate: Float): Int {
+        val number = ++ttsReferenceSequence
+        ttsReferences += TtsReference(number, request.text, request.locale.toLanguageTag(), rate, Double.NaN, Double.NaN)
+        return number
+    }
+
+    private fun updateTtsReferenceStart(number: Int, started: Double) {
+        val index = ttsReferences.indexOfFirst { it.n == number }
+        if (index >= 0) ttsReferences[index] = ttsReferences[index].copy(start = started - sessionStart)
+    }
+
+    private fun finishTtsReference(number: Int, spoken: Spoken) {
+        val index = ttsReferences.indexOfFirst { it.n == number }
+        if (index >= 0) {
+            val current = ttsReferences[index]
+            val start = spoken.start?.minus(sessionStart) ?: current.start
+            val end = spoken.end?.takeIf { spoken.error.isEmpty() || spoken.error == "tts_no_audio" }
+                ?.minus(sessionStart) ?: Double.NaN
+            ttsReferences[index] = current.copy(start = start, end = end)
+        }
+    }
+
+    private fun configureSpeakerRoute(audioManager: AudioManager) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val devices = audioManager.availableCommunicationDevices
+            val speaker = speakerDeviceType(devices.map { it.type })?.let { type ->
+                devices.firstOrNull { it.type == type }
+            }
+            val selected = speaker?.let(audioManager::setCommunicationDevice) ?: false
+            val active = audioManager.communicationDevice?.type
+            record("tts_route=通话 setCommunicationDevice=$selected active_type=$active mode=${audioManager.mode}")
+            if (!selected || active != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) record("speaker_route_failed")
+        } else {
+            audioManager.isSpeakerphoneOn = true
+            record("tts_route=通话 communication_device_api=legacy_speakerphone isSpeakerphoneOn=${audioManager.isSpeakerphoneOn} mode=${audioManager.mode}")
+            if (!audioManager.isSpeakerphoneOn) record("speaker_route_failed")
+        }
+    }
 
     private fun displayRow(fields: Array<String>) {
         rows.add(0, "#${fields[0]} · ${fields[4]} · seg_audio_s ${fields[7]} · e2e_voice_s ${fields[15]}\n原文：${fields[5]}\n译文：${fields[6]}\n${fields[17]}")
@@ -377,10 +433,11 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
 
     private fun restoreRoute() {
         if (routedThisSession) {
-            val audioManager = activity.getSystemService(AudioManager::class.java)
-            audioManager.isSpeakerphoneOn = originalSpeakerOn
+            val audioManager = checkNotNull(audioManagerForRoute)
+            if (Build.VERSION.SDK_INT >= 31) audioManager.clearCommunicationDevice()
+            else audioManager.isSpeakerphoneOn = originalSpeakerOn
             audioManager.mode = originalAudioMode
-            record("tts_route restored audio_mode=${audioManager.mode} speaker_on=${audioManager.isSpeakerphoneOn}")
+            record("tts_route restored audio_mode=${audioManager.mode} speaker_on=${if (Build.VERSION.SDK_INT < 31) audioManager.isSpeakerphoneOn else audioManager.communicationDevice?.type}")
             routedThisSession = false
         }
     }
@@ -407,6 +464,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                         unloadModels()
                     }
                 }
+                persistSessionEvidence()
                 withContext(Dispatchers.IO) { zipWavs(directory, zip) }
                 canUpload = true
                 status = failure.ifEmpty { "已停止，可上传 CSV 和 WAV ZIP" }
@@ -425,10 +483,26 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         failure = ""
         scope.launch {
             try {
-                for ((text, locale) in listOf("你好，这是朗读测试。" to Locale.SIMPLIFIED_CHINESE,
-                    "Hello, this is a speech test." to Locale.US)) {
-                    val result = speech.say(text, locale)
-                    if (result.error.isNotEmpty()) fail(result.error)
+                val audioManager = if (ttsRoute == "通话") activity.getSystemService(AudioManager::class.java) else null
+                val originalMode = audioManager?.mode
+                val originalSpeaker = audioManager?.takeIf { Build.VERSION.SDK_INT < 31 }?.isSpeakerphoneOn
+                speech.setRoute(ttsRoute)
+                try {
+                    if (audioManager != null) {
+                        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                        configureSpeakerRoute(audioManager)
+                    }
+                    for ((text, locale) in listOf("你好，这是朗读测试。" to Locale.SIMPLIFIED_CHINESE,
+                        "Hello, this is a speech test." to Locale.US)) {
+                        val result = speech.say(text, locale)
+                        if (result.error.isNotEmpty()) fail(result.error)
+                    }
+                } finally {
+                    if (audioManager != null && originalMode != null) {
+                        if (Build.VERSION.SDK_INT >= 31) audioManager.clearCommunicationDevice()
+                        else if (originalSpeaker != null) audioManager.isSpeakerphoneOn = originalSpeaker
+                        audioManager.mode = originalMode
+                    }
                 }
                 status = failure.ifEmpty { "朗读测试完成" }
             } finally {
@@ -463,5 +537,30 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
 
     private fun unloadModels() {
         try { engine.unload() } finally { xcheckEngine?.unload() }
+    }
+
+    private suspend fun persistSessionEvidence() {
+        val synthesisErrors = withContext(Dispatchers.IO) {
+            val ttsDirectory = File(directory, "tts").apply { mkdirs() }
+            val rows = mutableListOf(ttsLogHeader())
+            val errors = mutableListOf<Pair<Int, String>>()
+            for (reference in ttsReferences) {
+                val wav = File(ttsDirectory, reference.n.toString() + ".wav")
+                val error = speech.synthesizeToFile(reference.text, Locale.forLanguageTag(reference.locale), reference.rate, wav)
+                val fileName = if (error.isEmpty()) "tts/" + reference.n + ".wav" else ""
+                if (error.isNotEmpty()) {
+                    wav.delete()
+                    errors += reference.n to error
+                }
+                rows += ttsLogRow(reference, fileName)
+            }
+            File(directory, "tts_log.csv").writeText(rows.joinToString(System.lineSeparator(), postfix = System.lineSeparator()), Charsets.UTF_8)
+            errors
+        }
+        synthesisErrors.forEach { failure ->
+            record("tts reference " + failure.first + " synthesis failed: " + failure.second)
+        }
+        val completedLog = synchronized(logLock) { log.toString() }
+        withContext(Dispatchers.IO) { File(directory, "log.txt").writeText(completedLog, Charsets.UTF_8) }
     }
 }

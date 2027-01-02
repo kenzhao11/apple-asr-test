@@ -99,6 +99,24 @@ class EchoEvidenceTest {
         }
     }
 
+    @Test fun zipWavKeepsTtsSubdirectoryAndLog() {
+        val directory = java.nio.file.Files.createTempDirectory("tts_zip").toFile()
+        val nested = java.io.File(directory, "tts").apply { mkdirs() }
+        java.io.File(nested, "1.wav").writeBytes(byteArrayOf(1, 2, 3))
+        java.io.File(directory, "tts_log.csv").writeText("n,text\n1,hello\n")
+        val zip = java.io.File(directory.parentFile, "tts_zip_test.zip")
+        try {
+            zipWavs(directory, zip)
+            java.util.zip.ZipFile(zip).use { contents ->
+                assertNotNull(contents.getEntry("tts/1.wav"))
+                assertNotNull(contents.getEntry("tts_log.csv"))
+            }
+        } finally {
+            zip.delete()
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun catchUpRateUsesThreeTiers() {
         assertEquals(1.0f, ttsRate(0))
         assertEquals(1.2f, ttsRate(1))
@@ -196,5 +214,22 @@ class EchoEvidenceTest {
         assertEquals("tts_rate,tts_backlog", REALTIME_CSV_HEADER.split(',').takeLast(2).joinToString(","))
         assertEquals(29, REALTIME_CSV_HEADER.split(',').size)
         assertEquals("$CSV_HEADER,tts_rate,tts_backlog", REALTIME_CSV_HEADER)
+    }
+
+    @Test fun communicationSpeakerSelectionUsesBuiltinSpeakerType() {
+        val types = listOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        assertEquals(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, speakerDeviceType(types))
+        assertNull(speakerDeviceType(types.filterNot { it == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }))
+    }
+
+    @Test fun ttsLogRowEscapesTranslationAndMatchesHeader() {
+        val text = "\u4ed6\u8bf4 \"\u4f60\u597d,\u670b\u53cb\"\u3002"
+        val reference = TtsReference(3, text, "zh-CN", 1.2f, 1.23456, 2.34567)
+        assertEquals("n,text,locale,rate,start_s,end_s,file", ttsLogHeader())
+        val expectedText = "\u4ed6\u8bf4 \"\"\u4f60\u597d,\u670b\u53cb\"\"\u3002"
+        assertEquals("3,\"$expectedText\",zh-CN,1.2,1.235,2.346,tts/3.wav",
+            ttsLogRow(reference, "tts/3.wav"))
     }
 }

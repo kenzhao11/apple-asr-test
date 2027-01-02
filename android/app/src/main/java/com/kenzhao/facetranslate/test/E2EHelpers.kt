@@ -3,6 +3,7 @@ package com.kenzhao.facetranslate.test
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.util.Locale
+import android.media.AudioDeviceInfo
 import kotlin.math.ceil
 import kotlin.math.log10
 import kotlin.math.sqrt
@@ -93,6 +94,17 @@ fun isRepeatHallucination(text: String): Boolean {
 }
 
 internal const val XCHECK_MIN_SCORE = 0.40
+internal fun speakerDeviceType(types: Iterable<Int>): Int? = types.firstOrNull { it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+
+internal data class TtsReference(val n: Int, val text: String, val locale: String, val rate: Float,
+    val start: Double, val end: Double)
+
+internal fun ttsLogHeader() = "n,text,locale,rate,start_s,end_s,file"
+internal fun ttsLogRow(reference: TtsReference, fileName: String): String = csvLine(
+    reference.n, reference.text, reference.locale, reference.rate,
+    diagnosticNumber(reference.start), diagnosticNumber(reference.end), fileName,
+).trimEnd('\n')
+
 private val FILLER_CHARS = "嗯啊哦呃额唔噢".codePoints().toArray().toSet()
 private val xcheckSeparators = Regex("""[\p{P}\p{S}\p{Z}\s]""")
 
