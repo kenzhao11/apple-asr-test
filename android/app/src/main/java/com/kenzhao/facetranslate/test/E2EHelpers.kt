@@ -1,5 +1,7 @@
 package com.kenzhao.facetranslate.test
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.log10
@@ -11,6 +13,9 @@ const val CSV_HEADER = "$E2E_HEADER,seg_start_wall_s,tts_overlap_s,tts_route,kee
 fun shouldPauseForTts(keepListening: Boolean) = !keepListening
 
 const val REALTIME_CSV_HEADER = "$CSV_HEADER,tts_rate,tts_backlog"
+const val XCHECK_CSV_HEADER = "$REALTIME_CSV_HEADER,xcheck_text,xcheck_score,xcheck_s"
+internal fun realtimeCsvHeader(keepListening: Boolean) = if (keepListening) XCHECK_CSV_HEADER else CSV_HEADER
+internal fun realtimeCsvFields(keepListening: Boolean) = Array(if (keepListening) 32 else 27) { "" }
 const val CATCH_UP_TTS_RATE = 1.2f
 const val MAX_TTS_RATE = 1.4f
 
@@ -87,11 +92,38 @@ fun isRepeatHallucination(text: String): Boolean {
     return false
 }
 
+internal const val XCHECK_MIN_SCORE = 0.40
+private val FILLER_CHARS = "嗯啊哦呃额唔噢".codePoints().toArray().toSet()
+private val xcheckSeparators = Regex("""[\p{P}\p{S}\p{Z}\s]""")
+
+internal fun normalizeForXcheck(text: String): String = text.lowercase(Locale.ROOT).replace(xcheckSeparators, "")
+
+internal fun xcheckScore(nano: String, sv: String): Double {
+    val nanoCodePoints = normalizeForXcheck(nano).codePoints().toArray()
+    if (nanoCodePoints.isEmpty()) return 1.0
+    val remaining = normalizeForXcheck(sv).codePoints().toArray().toList().groupingBy { it }.eachCount().toMutableMap()
+    var matches = 0
+    for (point in nanoCodePoints) {
+        val count = remaining[point] ?: 0
+        if (count > 0) {
+            matches++
+            remaining[point] = count - 1
+        }
+    }
+    return matches.toDouble() / nanoCodePoints.size
+}
+
+internal fun isFillerOnly(text: String): Boolean {
+    val points = normalizeForXcheck(text).codePoints().toArray()
+    return points.isNotEmpty() && points.all { it in FILLER_CHARS }
+}
+
 internal suspend fun routeRecognizedText(
     fields: Array<String>,
     keepListening: Boolean,
     overlapSeconds: Double?,
     showSubtitles: (String, String) -> Unit,
+    crossCheck: (suspend () -> String?)? = null,
     translate: suspend () -> TtsRequest?,
 ): TtsRequest? {
     val text = fields[5]
@@ -102,20 +134,60 @@ internal suspend fun routeRecognizedText(
             fields[17] = ECHO_SUSPECT
             showSubtitles(text, ECHO_SUBTITLE)
         }
-        else -> return translate()
+        else -> {
+            if (crossCheck == null) return translate()
+            if (isFillerOnly(text)) {
+                fields[17] = "filler"
+                showSubtitles(text, "语气词（不朗读）")
+                return null
+            }
+            val began = System.nanoTime()
+            var warning = "xcheck_off"
+            val svText = try {
+                crossCheck()
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                warning = "xcheck_error"
+                null
+            } catch (_: LinkageError) {
+                warning = "xcheck_error"
+                null
+            }
+            if (svText == null) {
+                val request = translate()
+                fields[17] = appendError(fields[17], warning)
+                return request
+            }
+            val elapsed = (System.nanoTime() - began) / 1e9
+            val score = xcheckScore(text, svText)
+            if (fields.size >= 32) {
+                fields[29] = svText
+                fields[30] = diagnosticNumber(score)
+                fields[31] = diagnosticNumber(elapsed)
+            }
+            if (score < XCHECK_MIN_SCORE) {
+                fields[17] = "xcheck_reject"
+                showSubtitles(text, "疑似幻觉（未朗读）")
+                return null
+            }
+            return translate()
+        }
     }
     return null
 }
 
 internal fun finishImmediateRow(fields: Array<String>, fail: (String) -> Unit, write: (Array<String>) -> Unit) {
     val error = fields[17]
-    if (error.isNotEmpty() && error !in nonFailingAsrStatuses && !error.split(';').contains("e2e_clock_fallback")) {
+    val actionable = error.split(';').filterNot { it in xcheckWarnings }.joinToString(";")
+    if (actionable.isNotEmpty() && actionable !in nonFailingAsrStatuses && !actionable.split(';').contains("e2e_clock_fallback")) {
         fail(error)
     }
     write(fields)
 }
 
-private val nonFailingAsrStatuses = setOf("empty_asr", "silence_token", ECHO_SUSPECT)
+private val xcheckWarnings = setOf("xcheck_error", "xcheck_off")
+private val nonFailingAsrStatuses = setOf("empty_asr", "silence_token", ECHO_SUSPECT, "filler", "xcheck_reject")
 
 data class SegmentFeatures(val peak: Double, val p95Db: Double)
 

@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.k2fsa.sherpa.onnx.WaveReader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -137,6 +138,38 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }) { Text("识别 diag 文件夹") }
+                    OutlinedButton(enabled = !busy, onClick = {
+                        busy = true
+                        csv = ""
+                        errors = ""
+                        status = "准备 xcheck 文件"
+                        scope.launch {
+                            try {
+                                val root = checkNotNull(getExternalFilesDir(null)) { "外部应用目录不可用" }
+                                val files = withContext(Dispatchers.IO) { xcheckWavFiles(getExternalFilesDir("xcheck")) }
+                                if (files.isEmpty()) {
+                                    status = "xcheck 文件夹没有 WAV 文件"
+                                    return@launch
+                                }
+                                val output = File(root, "xcheck_" + timestamp() + ".csv")
+                                withContext(Dispatchers.IO) {
+                                    runXcheckBatch(files, output,
+                                        SherpaAsrEngine(this@MainActivity, "NANO"),
+                                        SherpaAsrEngine(this@MainActivity, "SV")) { current, total, file ->
+                                        runOnUiThread { status = "$current/$total ${file.name}" }
+                                    }
+                                }
+                                status = "完成 " + output.name
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Throwable) {
+                                status = "交叉核对失败"
+                                errors = error.toString()
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }) { Text("交叉核对 xcheck 文件夹") }
                     Text(status)
                     Text(errors)
                     Text(csv, style = MaterialTheme.typography.bodySmall)

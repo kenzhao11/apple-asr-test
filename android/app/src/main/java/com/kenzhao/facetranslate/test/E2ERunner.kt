@@ -7,8 +7,6 @@ import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.*
 
-private const val HEADER = CSV_HEADER
-
 class E2ERunner(private val activity: MainActivity, private val scope: CoroutineScope) {
     var mode by mutableStateOf("measurement")
     var silence by mutableIntStateOf(1000)
@@ -27,6 +25,9 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
     val rows = mutableStateListOf<String>()
     private val speech = Speech(activity, ::record)
     private val engine: AsrEngine = SherpaAsrEngine(activity, DEFAULT_ENGINE)
+    private var xcheckEngine: AsrEngine? = null
+    private var xcheckModel: Deferred<Boolean>? = null
+    private var xcheckLoadFailed = false
     private val core = SegmenterCore()
     private var input: Job? = null
     private var pending: Job? = null
@@ -67,7 +68,7 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         canUpload = false
         try {
             check(directory.mkdir()) { "结果目录创建失败 $directory" }
-            csv.writeText((if (keepListening) REALTIME_CSV_HEADER else HEADER) + "\n")
+            csv.writeText(realtimeCsvHeader(keepListening) + "\n")
             evidenceCsvWriter = EvidenceCsvWriter({ csv.appendText(it) }, ::fail)
         } catch (e: Exception) {
             fail(e.toString())
@@ -107,6 +108,19 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         running = true
         status = "加载 $DEFAULT_ENGINE 模型"
         model = scope.async(Dispatchers.IO) { runCatching { engine.load() } }
+        xcheckLoadFailed = false
+        xcheckEngine = if (keepListening) SherpaAsrEngine(activity, "SV") else null
+        xcheckModel = xcheckEngine?.let { sv ->
+            scope.async {
+                val result = withContext(Dispatchers.IO) { runCatching { sv.load() } }
+                result.exceptionOrNull()?.let {
+                    xcheckLoadFailed = true
+                    record("xcheck_off: SenseVoice load failed: $it")
+                    withContext(Dispatchers.IO) { runCatching { sv.unload() } }
+                }
+                result.isSuccess
+            }
+        }
         input = scope.launch {
             try {
                 if (files) feedRecordedFiles() else capture(mode, ::record, ::accept, rawWriter,
@@ -202,16 +216,19 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
             } catch (e: Exception) {
                 ensureActive()
                 fail(e.toString())
-                if (keepListening) writeCsvRow(Array(29) { "" }.also {
-                    it[0] = number.toString()
-                    it[17] = "segment_error: $e"
-                })
+                if (keepListening) {
+                    xcheckModel?.await()
+                    writeCsvRow(realtimeCsvFields(true).also {
+                        it[0] = number.toString()
+                        it[17] = "segment_error: $e"
+                    })
+                }
             }
         }
     }
 
     private suspend fun process(number: Int, wav: File, segment: Segment, queued: Double, wall: Double?, startWall: Double?, initial: String) {
-        val fields = Array(if (keepListening) 29 else 27) { "" }
+        val fields = realtimeCsvFields(keepListening)
         fields[0] = number.toString()
         fields[1] = if (segment.tooShort) "" else wav.name
         fields[2] = mode
@@ -239,21 +256,40 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
                 fields[9] = (now() - began).seconds()
                 fields[16] = pss().seconds()
                 val overlap = if (keepListening) rawOverlapForSegment(startWall, wall) else null
+                val svLoaded = xcheckModel?.await() == true
+                val crossCheck: (suspend () -> String?)? = if (keepListening) {
+                    {
+                        if (!svLoaded) null else withContext(Dispatchers.IO) {
+                            try {
+                                checkNotNull(xcheckEngine).recognize(segment.samples, 16000)
+                            } catch (failure: LinkageError) {
+                                xcheckLoadFailed = true
+                                record("xcheck_error: SenseVoice unavailable: $failure")
+                                null
+                            }
+                        }
+                    }
+                } else null
                 request = routeRecognizedText(fields, keepListening, overlap, { original, label ->
                     transcript = original
                     translation = label
-                }) {
+                }, crossCheck) {
                     val translated = translateAndSpeak(fields, end)
                     if (fallback) fields[17] = appendError(fields[17], "e2e_clock_fallback")
                     translated
                 }
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                fields[17] = "asr_error: $e"
+                fields[17] = appendError(fields[17], "asr_error: $e")
+                request = null
+            } catch (e: LinkageError) {
+                currentCoroutineContext().ensureActive()
+                fields[17] = appendError(fields[17], "asr_error: $e")
             }
         }
         val voice = request
         if (voice == null) {
+            xcheckModel?.await()
             if (keepListening) fields[24] = overlapForSegment(startWall, wall)
             finishImmediateRow(fields, ::fail, ::writeCsvRow)
             return
@@ -332,6 +368,9 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         rawOverlapForSegment(start, end)?.let(::diagnosticNumber).orEmpty()
 
     private fun writeCsvRow(fields: Array<String>) {
+        if (xcheckLoadFailed && "xcheck_off" !in fields[17].split(';')) {
+            fields[17] = appendError(fields[17], "xcheck_off")
+        }
         evidenceCsvWriter.write(csvLine(*fields))
         displayRow(fields)
     }
@@ -355,15 +394,20 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
         if (!keepListening) restoreRoute()
         scope.launch {
             try {
-                input?.cancelAndJoin()
-                core.finishPending().forEach(::enqueue)
-                pending?.join()
-                speaking?.drain(::restoreRoute)
-                model.await()
-                withContext(Dispatchers.IO) {
-                    engine.unload()
-                    zipWavs(directory, zip)
+                try {
+                    input?.cancelAndJoin()
+                    core.finishPending().forEach(::enqueue)
+                    pending?.join()
+                    speaking?.drain(::restoreRoute)
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        pending?.join()
+                        model.join()
+                        xcheckModel?.join()
+                        unloadModels()
+                    }
                 }
+                withContext(Dispatchers.IO) { zipWavs(directory, zip) }
                 canUpload = true
                 status = failure.ifEmpty { "已停止，可上传 CSV 和 WAV ZIP" }
             } catch (e: Exception) {
@@ -414,6 +458,10 @@ class E2ERunner(private val activity: MainActivity, private val scope: Coroutine
     fun close() {
         restoreRoute()
         speech.close()
-        scope.coroutineContext.job.invokeOnCompletion { engine.unload() }
+        scope.coroutineContext.job.invokeOnCompletion { unloadModels() }
+    }
+
+    private fun unloadModels() {
+        try { engine.unload() } finally { xcheckEngine?.unload() }
     }
 }
